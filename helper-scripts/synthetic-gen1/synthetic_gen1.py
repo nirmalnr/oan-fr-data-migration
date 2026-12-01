@@ -14,6 +14,7 @@ import datetime
 import json
 import math
 import random
+import re
 import secrets
 import sys
 from pathlib import Path
@@ -242,6 +243,7 @@ class Generator:
         self.cases = []
         self.uids = []        # (farmer row, uid) given so far: shared_uid reuses one
         self.persons = []     # farmer rows: duplicate_person copies one
+        self.units_made = []  # each unit's people, household, creation time and state: for History
         self.enumerators = [self._enumerator() for _ in range(args.enumerators)]
 
     # -- small helpers
@@ -294,9 +296,13 @@ class Generator:
                          grandfather if m["last_name"] == head["last_name"] else rng.choice(self.male_names),
                          is_head=m is head and household is not None, household=household, members=members)
 
+        made = {"people": list(family_ids.values()), "household": None, "created": created, "state": state,
+                "enumerator": enumerator["id"]}
+        self.units_made.append(made)
         if household is None:
             return
         gid = self.ids.next("res_partner")
+        made["household"] = gid
         self.rows["res_partner"].append({
             **self._partner_base(gid, created), "is_group": True,
             "name": f"{head['last_name'].upper()} HOUSEHOLD", "state": state, "registration_date": registered,
@@ -528,6 +534,421 @@ class Generator:
                 self.unit(members, household, head)
 
 
+# -- history: Gen 1's change log and update requests ------------------------------------------------
+
+# Gen 1 started logging changes here; nothing before it is in the log (as with a real log that
+# was switched on after the first registrations)
+LOG_START = datetime.datetime(2024, 7, 1)
+LOG_END = datetime.datetime(2026, 11, 28, 17, 0)
+
+STR, INT, FLOAT, BOOL, DATE, M2O, M2M = "str", "int", "float", "bool", "date", "m2o", "m2m"
+# The fields Gen 1 logs for each record, as the history migration reads them
+# (farmer_profile/gen1_log.py): field -> (kind, the list its ids are in)
+LOGGED = {
+    "res_partner": ("res.partner", {
+        **{f: (STR, None) for f in ("name", "given_name", "family_name", "gf_name_eng", "gender", "martial_status",
+                                    "education", "is_disabled", "farming_type", "has_personal_phone",
+                                    "has_national_id", "hh_is_household_head", "is_farmer", "state",
+                                    "rejection_reason", "odk_instance_id", "other_family_member_own_land",
+                                    "other_farmer_in_hh", "address")},
+        **{f: (INT, None) for f in ("age_int", "size_of_family", "number_of_children_in_family",
+                                    "number_of_males_in_family", "number_of_females_in_family")},
+        "partner_latitude": (FLOAT, None), "partner_longitude": (FLOAT, None),
+        "is_psnp_user": (BOOL, None), "father_included": (BOOL, None), "mother_included": (BOOL, None),
+        "birthdate": (DATE, None), "registration_date": (DATE, None),
+        "region": (M2O, "regions"), "zone": (M2O, "zones"), "woreda": (M2O, "woredas"), "kebele": (M2O, "kebeles"),
+        "primary_Language": (M2O, "languages"), "hh_income_type": (M2M, "incomes")}),
+    "g2p_phone_number": ("g2p.phone.number", {"phone_no": (STR, None), "phone_type": (STR, None)}),
+    "g2p_reg_id": ("g2p.reg.id", {"id_type": (M2O, "id_types"), "value": (STR, None), "status": (STR, None)}),
+    "g2p_land_information": ("g2p.land.information", {
+        **{f: (STR, None) for f in ("land_id", "ownership_type", "polygon_data", "current_land_use",
+                                    "soil_fertility", "means_of_acquisition")},
+        "total_land_area": (FLOAT, None), "certficate_provided": (BOOL, None), "year_of_acquisition": (DATE, None),
+        "land_kebele": (M2O, "kebeles")}),
+    "g2p_crop_information": ("g2p.crop.information", {
+        "crop": (M2O, "crops"), "season": (M2O, "seasons"), "collected_gc": (DATE, None),
+        "collected_ec": (STR, None), "is_diseased": (STR, None), "illness_type": (M2M, "illnesses")}),
+    "g2p_livestock_information": ("g2p.livestock.information", {
+        "livestock_type": (M2O, "livestock"), "number_of_livestock": (INT, None), "season": (M2O, "seasons"),
+        "collected_gc": (DATE, None), "collected_ec": (STR, None), "is_diseased": (STR, None)}),
+    "g2p_group_membership": ("g2p.group.membership", {"kind": (M2M, "kinds")}),
+}
+CHILDREN = ("g2p_reg_id", "g2p_phone_number", "g2p_land_information", "g2p_crop_information",
+            "g2p_livestock_information")
+EDUCATION_ORDER = ["illiterate", "read_write", "basic", "intermediary", "higher_education"]
+UPDATE_MESSAGES = ["Corrected at the kebele office", "Farmer asked for a correction", "Data quality review",
+                   "Updated during the annual verification"]
+
+
+def pg_quoted(s, specials):
+    """s as Postgres writes it inside a record or an array: in double quotes when it has to be."""
+    if s == "" or any(c in specials or c.isspace() for c in s):
+        return '"' + s.replace("\\", "\\\\").replace('"', '\\"' if specials == ARRAY_SPECIALS else '""') + '"'
+    return s
+
+
+RECORD_SPECIALS, ARRAY_SPECIALS = ',()"\\', ',{}"\\'
+
+
+def logged(kind, value, names=None, as_text=False):
+    """A value as Gen 1's log holds it: Odoo's read() value, written by psycopg2 into a text column.
+    A many2one is "(12,Amhara)", a many2many "{3,4}" (in *_text: "{"(3,Head)",...}"), empty "false"."""
+    names = names or {}
+    if kind == M2M:
+        value = value or []
+        if as_text:
+            return "{" + ",".join(pg_quoted(f"({i},{pg_quoted(names.get(i, ''), RECORD_SPECIALS)})", ARRAY_SPECIALS)
+                                  for i in value) + "}"
+        return "{" + ",".join(str(i) for i in value) + "}"
+    if value is None or value is False:
+        return "false"
+    if kind == M2O:
+        return f"({value},{pg_quoted(names.get(value, ''), RECORD_SPECIALS)})"
+    if kind == BOOL:
+        return "true" if value else "false"
+    if isinstance(value, datetime.datetime):
+        return value.isoformat(sep=" ")
+    if isinstance(value, datetime.date):
+        return value.isoformat()
+    return str(value)
+
+
+class History:
+    """The made-up records' history in Gen 1: a change log (audit database) and update requests.
+
+    Each unit's story: registered (the record as first imported), maybe edited while draft,
+    approved or rejected, then for approved farmers 1 to 3 later changes (each an update request
+    approved by a validator, or a staff edit of a land, crop, phone or ID), and for those in
+    update_requested a pending request. It is written backwards from the records as they are,
+    so the log always ends at what the farmer database holds."""
+
+    def __init__(self, gen: Generator, rng: random.Random, messy: float):
+        self.gen, self.rng, self.lists, self.messy = gen, rng, gen.lists, messy
+        self.logs, self.lines, self.requests, self.cases = [], [], [], []
+        self.request_no = self.session_no = 0
+        self.sessions = {}
+        self.names = {key: {int(r["id"]): r.get("name") or "" for r in rows}
+                      for key, rows in self.lists.rows.items() if rows and "id" in rows[0]}
+        self.kebeles_of = collections.defaultdict(list)
+        for _, _, w, k in gen.places.chains:
+            if k:
+                self.kebeles_of[int(w["id"])].append(int(k["id"]))
+        rows = gen.rows
+        # the records as they are now, which the history ends at; changed backwards as it goes
+        self.now = {(t, r["id"]): dict(r) for t in LOGGED for r in rows.get(t, [])}
+        for r in rows["g2p_hh_income_res_partner_rel"]:
+            self.now[("res_partner", r["res_partner_id"])].setdefault("hh_income_type", []).append(r["g2p_hh_income_id"])
+        for r in rows["g2p_group_membership_g2p_group_membership_kind_rel"]:
+            self.now[("g2p_group_membership", r["g2p_group_membership_id"])].setdefault("kind", []).append(
+                r["g2p_group_membership_kind_id"])
+        for r in rows["g2p_crop_information_g2p_illness_type_rel"]:
+            self.now[("g2p_crop_information", r["g2p_crop_information_id"])].setdefault("illness_type", []).append(
+                r["g2p_illness_type_id"])
+        self.children = collections.defaultdict(list)  # partner -> its records
+        for t in CHILDREN:
+            for r in rows.get(t, []):
+                self.children[r["partner_id"]].append((t, r["id"]))
+        self.memberships = collections.defaultdict(list)  # household -> its memberships
+        for r in rows["g2p_group_membership"]:
+            self.memberships[r["group"]].append(("g2p_group_membership", r["id"]))
+        self.last_change = {}  # record -> when it last changed: its write_date
+
+    # -- small helpers
+    def between(self, a, b):
+        if b <= a:
+            return a
+        return a + datetime.timedelta(seconds=self.rng.randint(0, int((b - a).total_seconds())))
+
+    def request(self):
+        self.request_no += 1
+        return self.request_no
+
+    def session(self, user, at):
+        key = (user, at.date())
+        if key not in self.sessions:
+            self.session_no += 1
+            self.sessions[key] = self.session_no
+        return self.sessions[key]
+
+    def display(self, table, rec):
+        if table == "res_partner":
+            return rec.get("name") or ""
+        if table == "g2p_phone_number":
+            return rec.get("phone_no") or ""
+        if table == "g2p_land_information":
+            return rec.get("land_id") or ""
+        if table == "g2p_crop_information":
+            return self.names.get("crops", {}).get(rec.get("crop"), "")
+        if table == "g2p_reg_id":
+            return rec.get("value") or ""
+        return f"{LOGGED[table][0]},{rec['id']}"
+
+    def log(self, table, rid, method, user, at, request, changes, log_type="full"):
+        """One log: changes = [(field, old, new)] in the record's own values."""
+        model, fields = LOGGED[table]
+        entry = {"local": len(self.logs), "model": model, "table": table, "res_id": rid, "method": method,
+                 "log_type": log_type, "user": user, "at": at, "request": request,
+                 "session": self.session(user, at), "name": self.display(table, self.now[(table, rid)])}
+        self.logs.append(entry)
+        for field, old, new in changes:
+            kind, key = fields[field]
+            names = self.names.get(key, {}) if key else {}
+            fast = log_type == "fast" and method == "write"
+            self.lines.append({"log": entry, "model": model, "field": field, "user": user, "at": at,
+                               "old_value": "false" if fast else logged(kind, old, names),
+                               "new_value": logged(kind, new, names),
+                               "old_value_text": "false" if fast else logged(kind, old, names, as_text=True),
+                               "new_value_text": logged(kind, new, names, as_text=True)})
+        if method != "unlink":
+            self.last_change[(table, rid)] = max(self.last_change.get((table, rid), at), at)
+
+    def created(self, table, rid, user, at, request):
+        rec = self.now[(table, rid)]
+        fields = LOGGED[table][1]
+        changes = [(f, None, rec.get(f)) for f in fields if rec.get(f) not in (None, [], "")
+                   and not (isinstance(rec.get(f), str) and rec[f].startswith("@"))]
+        self.log(table, rid, "create", user, at, request, changes)
+
+    # -- changes, made backwards: the old value is made up, the new one is the record now
+    def partner_change(self, pid):
+        """(field, old, new) changes to a farmer, the record set back to the old values; None if none fits."""
+        rng, rec = self.rng, self.now[("res_partner", pid)]
+        options = []
+        if rec.get("given_name") and len(rec["given_name"]) > 3:
+            options.append("given_name")
+        if rec.get("martial_status"):
+            options.append("martial_status")
+        if rec.get("education") in EDUCATION_ORDER[1:]:
+            options.append("education")
+        if rec.get("woreda") and len(self.kebeles_of.get(rec["woreda"], [])) > 1:
+            options.append("kebele")
+        if rec.get("has_personal_phone") == "yes":
+            options.append("has_personal_phone")
+        if isinstance(rec.get("birthdate"), datetime.date):
+            options.append("birthdate")
+        if rec.get("primary_Language") and len(self.names.get("languages", {})) > 1:
+            options.append("primary_Language")
+        if (rec.get("size_of_family") or 0) > 1:
+            options.append("size_of_family")
+        if not options:
+            return None
+        field = rng.choice(options)
+        new = rec.get(field)
+        if field == "given_name":
+            i = rng.randrange(1, len(new) - 1)
+            old = new[:i] + new[i + 1:] if rng.random() < 0.5 else new[:i] + new[i] + new[i:]
+            changes = [(field, old, new)]
+            old_name = f"{old} {rec.get('family_name') or ''} {rec.get('gf_name_eng') or ''}".upper().strip()
+            changes.append(("name", old_name, rec["name"]))
+            rec["name"] = old_name
+        else:
+            if field == "martial_status":
+                old = rng.choice([o for o in ("single", "married", "divorced", "widowed") if o != new])
+            elif field == "education":
+                old = EDUCATION_ORDER[EDUCATION_ORDER.index(new) - 1]
+            elif field == "kebele":
+                old = rng.choice([k for k in self.kebeles_of[rec["woreda"]] if k != new])
+            elif field == "has_personal_phone":
+                old = "no"
+            elif field == "birthdate":
+                old = datetime.date(new.year, rng.randint(1, 12), rng.randint(1, 28))
+                if old == new:
+                    old = old.replace(day=old.day % 28 + 1)
+            elif field == "primary_Language":
+                old = rng.choice([i for i in self.names["languages"] if i != new])
+            else:  # size_of_family
+                old = new - 1
+            changes = [(field, old, new)]
+        rec[field] = old
+        return changes
+
+    def child_change(self, pid):
+        """(table, id, [(field, old, new)]) for one of the farmer's records; None if none fits."""
+        rng = self.rng
+        options = []
+        for table, rid in self.children.get(pid, []):
+            rec = self.now[(table, rid)]
+            if table == "g2p_phone_number":
+                options.append((table, rid, "phone_no"))
+            elif table == "g2p_land_information":
+                if (rec.get("total_land_area") or 0) > 0:
+                    options.append((table, rid, "total_land_area"))
+                options.append((table, rid, "ownership_type"))
+            elif table == "g2p_crop_information" and len(self.names.get("seasons", {})) > 1 and rec.get("season"):
+                options.append((table, rid, "season"))
+            elif table == "g2p_reg_id" and rec.get("value") and re.fullmatch(r"\d{4} \d{4} \d{4}", rec["value"]):
+                options.append((table, rid, "value"))
+        if not options:
+            return None
+        table, rid, field = rng.choice(options)
+        rec = self.now[(table, rid)]
+        new = rec[field]
+        if field == "phone_no":
+            old = "+2519" + "".join(rng.choice("0123456789") for _ in range(8))
+        elif field == "total_land_area":
+            old = round(float(new) * rng.uniform(0.5, 1.5), 2)
+        elif field == "ownership_type":
+            old = rng.choice([o for o in ("owner", "tenant", "crop_share", "family_gift") if o != new])
+        elif field == "season":
+            old = rng.choice([i for i in self.names["seasons"] if i != new])
+        else:  # a UID with one digit wrong
+            i = rng.choice([j for j, c in enumerate(new) if c.isdigit()])
+            old = new[:i] + str((int(new[i]) + rng.randint(1, 9)) % 10) + new[i + 1:]
+        rec[field] = old
+        return table, rid, [(field, old, new)]
+
+    def change_request(self, pid, state, at, user, changes, unit, validated=None):
+        new_values = {}
+        for field, _, new in changes:
+            if field != "name":
+                new_values[field] = new.isoformat() if isinstance(new, datetime.date) else new
+        rid = self.gen.ids.next("res_partner_change_request")
+        portal = user == "agent"
+        self.requests.append({
+            "id": rid, "partner_id": pid, "name": None, "state": state,
+            "request_source": "portal" if portal else "odoo", "requested_by": user,
+            "validator": "validator" if validated else None, "new_values": new_values,
+            "update_message": self.rng.choice(UPDATE_MESSAGES), "replace_related_records": portal,
+            "validated_on": validated, "import_source_id": "@odk" if portal else None,
+            "enumerator_id": unit["enumerator"] if portal else None, "create_date": at, "write_date": validated or at})
+
+    # -- one unit's story
+    def unit(self, u):
+        rng = self.rng
+        t0 = u["created"]
+        people = u["people"]
+        farmers = [p for p in people if self.now[("res_partner", p)].get("is_farmer") == "yes"] or people
+        state = u["state"]
+        approved_at = t0 + datetime.timedelta(days=rng.randint(1, 45), hours=rng.randint(0, 5)) \
+            if state != "draft" else None
+        events = []  # (when, what)
+        if rng.random() < 0.25:
+            events.append((self.between(t0 + datetime.timedelta(hours=2),
+                                        approved_at or t0 + datetime.timedelta(days=60)), "draft_edit"))
+        if approved_at:
+            events.append((approved_at, "decided"))
+        if state in ("approved", "update_requested"):
+            start = max(approved_at, LOG_START) + datetime.timedelta(days=1)
+            end = LOG_END - datetime.timedelta(days=10)
+            for _ in range(self.gen.rng.choices([0, 1, 2, 3], [40, 30, 20, 10])[0]):
+                events.append((self.between(start, end), "version"))
+            if rng.random() < 0.05:
+                events.append((self.between(start, end), "rejected_request"))
+            if rng.random() < 0.05 and any(t == "g2p_phone_number" for p in farmers for t, _ in self.children[p]):
+                events.append((self.between(start, end), "phone_removed"))
+        if state == "update_requested":
+            last = max([at for at, _ in events] + [approved_at])
+            events.append((self.between(last + datetime.timedelta(hours=1), LOG_END), "update_requested"))
+        added_later = set()
+        phantoms = []
+        for at, what in sorted(events, reverse=True):  # newest first
+            if at < LOG_START:
+                continue  # before the log: nothing is known of it
+            request = self.request()
+            if what == "version":
+                pid = rng.choice(farmers)
+                kind = "fast" if self.messy and rng.random() < self.messy else "full"
+                written = len(self.logs)
+                crops = [rid for t, rid in self.children[pid] if t == "g2p_crop_information" and rid not in added_later]
+                if crops and rng.random() < 0.2:  # a crop added in this change
+                    rid = rng.choice(crops)
+                    added_later.add(rid)
+                    self.created("g2p_crop_information", rid, "staff", at, request)
+                elif rng.random() < 0.6:
+                    changes = self.partner_change(pid)
+                    if changes:
+                        via = rng.choice(["agent", "agent", "staff"])
+                        self.change_request(pid, "approved", at - datetime.timedelta(days=rng.randint(1, 14)),
+                                            via, changes, u, validated=at)
+                        self.log("res_partner", pid, "write", "validator", at, request, changes, kind)
+                else:
+                    found = self.child_change(pid)
+                    if found:
+                        table, rid, changes = found
+                        self.log(table, rid, "write", "staff", at, request, changes, kind)
+                if kind == "fast" and any(lg["method"] == "write" for lg in self.logs[written:]):
+                    self.cases.append({"case": "fast_log", "local_id": pid,
+                                       "name": self.now[("res_partner", pid)].get("name"),
+                                       "detail": f"a change on {at:%Y-%m-%d} logged without its old values"})
+            elif what == "draft_edit":
+                pid = rng.choice(people)
+                changes = self.partner_change(pid)
+                if changes:
+                    self.log("res_partner", pid, "write", "staff", at, request, changes)
+            elif what == "decided":
+                for pid in people:
+                    rec = self.now[("res_partner", pid)]
+                    changes = [("state", "draft", rec["state"] if rec["state"] == "rejected" else "approved")]
+                    if rec["state"] == "rejected":
+                        changes.append(("rejection_reason", None, rec.get("rejection_reason")))
+                        rec["rejection_reason"] = None
+                    self.log("res_partner", pid, "write", "validator", at, request, changes)
+                    rec["state"] = "draft"
+            elif what == "update_requested":
+                for pid in people:
+                    rec = self.now[("res_partner", pid)]
+                    self.log("res_partner", pid, "write", "agent", at, request,
+                             [("state", "approved", "update_requested")])
+                    rec["state"] = "approved"
+                pid = rng.choice(farmers)
+                proposal = self.partner_change(pid)
+                if proposal:  # pending: not applied, so the record keeps its value
+                    for field, old, new in proposal:
+                        self.now[("res_partner", pid)][field] = new
+                    self.change_request(pid, "pending", at, "agent", [(f, n, o) for f, o, n in proposal], u)
+            elif what == "rejected_request":
+                pid = rng.choice(farmers)
+                proposal = self.partner_change(pid)
+                if proposal:
+                    for field, old, new in proposal:
+                        self.now[("res_partner", pid)][field] = new
+                    self.change_request(pid, "rejected", at - datetime.timedelta(days=2), "agent",
+                                        [(f, n, o) for f, o, n in proposal], u, validated=at)
+            elif what == "phone_removed":
+                pid = rng.choice([p for p in farmers if any(t == "g2p_phone_number" for t, _ in self.children[p])])
+                rid = self.gen.ids.next("g2p_phone_number")  # a second number, deleted: only in the log
+                self.now[("g2p_phone_number", rid)] = {"id": rid, "partner_id": pid, "phone_type": "secondary",
+                                                       "phone_no": "+2519" + "".join(rng.choice("0123456789")
+                                                                                     for _ in range(8))}
+                phantoms.append(("g2p_phone_number", rid, pid))
+                self.log("g2p_phone_number", rid, "unlink", "staff", at, request, [])
+        if t0 < LOG_START:
+            return
+        # registered: each record as first imported, in one request
+        request = self.request()
+        extra = collections.defaultdict(list)
+        for table, rid, pid in phantoms:
+            extra[pid].append((table, rid))
+        for pid in people:
+            self.created("res_partner", pid, "importer", t0, request)
+            for table, rid in self.children[pid] + extra[pid]:
+                if rid not in added_later or table != "g2p_crop_information":
+                    self.created(table, rid, "importer", t0, request)
+        if u["household"]:
+            self.created("res_partner", u["household"], "importer", t0, request)
+            for table, rid in self.memberships[u["household"]]:
+                self.created(table, rid, "importer", t0, request)
+
+    def run(self):
+        for u in self.gen.units_made:
+            self.unit(u)
+        # log ids in time order, as Gen 1 gives them
+        order = sorted(self.logs, key=lambda lg: (lg["at"], lg["request"], lg["local"]))
+        for i, lg in enumerate(order, start=1):
+            lg["id"] = i
+        self.logs = [{k: v for k, v in lg.items() if k != "local"} for lg in order]
+        self.lines.sort(key=lambda ln: (ln["log"]["id"], ln["field"]))
+        for i, ln in enumerate(self.lines, start=1):
+            ln["id"], ln["log_id"] = i, ln.pop("log")["id"]
+        # every record's write_date: its last change
+        for t in LOGGED:
+            for r in self.gen.rows.get(t, []):
+                if (t, r["id"]) in self.last_change and "write_date" in r:
+                    r["write_date"] = max(r["write_date"], self.last_change[(t, r["id"])])
+        self.gen.rows["res_partner_change_request"] = self.requests
+        self.gen.cases += self.cases
+
+
 # -- writing SQL --------------------------------------------------------------------------------------
 
 # The tables written, in order, and which columns hold another row's local id
@@ -545,15 +966,31 @@ TABLES = {
     "g2p_crop_information": {"id": "g2p_crop_information", "partner_id": "res_partner"},
     "g2p_crop_information_g2p_illness_type_rel": {"g2p_crop_information_id": "g2p_crop_information"},
     "g2p_livestock_information": {"id": "g2p_livestock_information", "partner_id": "res_partner"},
+    # Gen 1's update requests (g2p_lock_unlock): left out where that module isn't installed
+    "res_partner_change_request": {"id": "res_partner_change_request", "partner_id": "res_partner",
+                                   "requested_by": "@user", "validator": "@user", "import_source_id": "@odk",
+                                   "enumerator_id": "g2p_enumerator"},
 }
 
 FUNCTIONS = r"""
--- Each table's ids start after the highest it has now
-CREATE TEMP TABLE synth_base (tbl text PRIMARY KEY, base bigint) ON COMMIT DROP;
+-- Each table's ids start after the highest it has now (kept after COMMIT: the change log needs them)
+CREATE TEMP TABLE synth_base (tbl text PRIMARY KEY, base bigint);
+-- Gen 1 users the history is by: the first internal users (validator, staff), a portal user (agent),
+-- and the superuser for imports
+CREATE TEMP TABLE synth_users (role text PRIMARY KEY, id bigint);
+INSERT INTO synth_users
+  WITH staff AS (SELECT id, row_number() OVER (ORDER BY id) AS n FROM res_users
+                  WHERE active AND NOT coalesce(share, false) AND id > 2)
+  SELECT 'validator', coalesce((SELECT id FROM staff WHERE n = 1), 2)
+  UNION ALL SELECT 'staff', coalesce((SELECT id FROM staff WHERE n = 2), (SELECT id FROM staff WHERE n = 1), 2)
+  UNION ALL SELECT 'agent', coalesce((SELECT min(id) FROM res_users WHERE active AND share),
+                                     (SELECT id FROM staff WHERE n = 2), 2)
+  UNION ALL SELECT 'importer', 1;
 CREATE FUNCTION pg_temp.synth_bases(tbls text[]) RETURNS void LANGUAGE plpgsql AS $f$
 DECLARE t text; s text; m bigint; l bigint;
 BEGIN
   FOREACH t IN ARRAY tbls LOOP
+    CONTINUE WHEN to_regclass(t) IS NULL;
     EXECUTE format('SELECT coalesce(max(id), 0) FROM %I', t) INTO m;
     s := pg_get_serial_sequence(t, 'id');
     IF s IS NOT NULL THEN EXECUTE format('SELECT last_value FROM %s', s) INTO l; END IF;
@@ -565,6 +1002,11 @@ END $f$;
 CREATE FUNCTION pg_temp.synth_load(tbl text, refs jsonb, data jsonb) RETURNS void LANGUAGE plpgsql AS $f$
 DECLARE have text[]; lost text[]; list text; company bigint; odk bigint;
 BEGIN
+  IF to_regclass(tbl) IS NULL THEN
+    RAISE NOTICE '%: not in this database (its Gen 1 module is not installed): % rows left out',
+      tbl, jsonb_array_length(data);
+    RETURN;
+  END IF;
   SELECT min(id) INTO company FROM res_company;
   IF to_regclass('g2p_import_source') IS NOT NULL THEN
     EXECUTE $q$SELECT min(id) FROM g2p_import_source t
@@ -575,6 +1017,7 @@ BEGIN
                     WHEN e->>r.key IS NULL THEN 'null'::jsonb
                     WHEN r.value #>> '{}' = '@company' THEN to_jsonb(company)
                     WHEN r.value #>> '{}' = '@odk' THEN to_jsonb(odk)
+                    WHEN r.value #>> '{}' = '@user' THEN (SELECT to_jsonb(u.id) FROM synth_users u WHERE u.role = e->>r.key)
                     -- a farmer's unique_id and farmer_id, made from its record id
                     WHEN r.value #>> '{}' IN ('@unique', '@farmer') THEN to_jsonb(
                       CASE r.value #>> '{}' WHEN '@farmer' THEN 'FR-' ELSE '' END || '8' || lpad(((e->>r.key)::bigint
@@ -629,7 +1072,7 @@ def text(v):
     return "'" + str(v).replace("'", "''") + "'"
 
 
-def write_sql(path, gen: Generator, header):
+def write_sql(path, gen: Generator, header, history=None):
     parts = [header, "\\set ON_ERROR_STOP on", "BEGIN;", FUNCTIONS]
 
     def call(body):
@@ -658,12 +1101,15 @@ def write_sql(path, gen: Generator, header):
                               ensure_ascii=False, separators=(",", ":"))
             call(f"pg_temp.synth_load({text(table)}, {dollar(json.dumps(refs))}::jsonb, {dollar(data)}::jsonb)")
 
-    parts.append("\n-- Odoo's id sequences: past the rows added")
-    parts.append(f"""DO $$ DECLARE t text; s text; BEGIN
+    # Ids taken, also by records that the history deletes again (they are only in the change log)
+    taken = json.dumps({t: gen.ids.n[t] for t in with_id})
+    parts.append("\n-- Odoo's id sequences: past the ids taken")
+    parts.append(f"""DO $$ DECLARE t text; s text; n jsonb := '{taken}'; BEGIN
   FOREACH t IN ARRAY ARRAY[{', '.join(text(t) for t in with_id)}] LOOP
-    s := pg_get_serial_sequence(t, 'id');
+    s := CASE WHEN to_regclass(t) IS NOT NULL THEN pg_get_serial_sequence(t, 'id') END;
     IF s IS NOT NULL THEN
-      EXECUTE format('SELECT setval(%L, GREATEST((SELECT coalesce(max(id), 1) FROM %I), (SELECT last_value FROM %s)))', s, t, s);
+      EXECUTE format('SELECT setval(%L, GREATEST((SELECT coalesce(max(id), 1) FROM %I), (SELECT last_value FROM %s), %s))',
+                     s, t, s, (SELECT base FROM synth_base WHERE tbl = t) + coalesce((n->>t)::int, 0));
     END IF;
   END LOOP;
 END $$;""")
@@ -673,7 +1119,103 @@ END $$;""")
     b + 1, b + {gen.ids.n['res_partner']}, b;
 END $$;""")
     parts.append("COMMIT;\n")
+    if history is not None:
+        parts.append(audit_sql(history))
     Path(path).write_text("\n".join(parts), encoding="utf-8")
+
+
+# The change log goes into Gen 1's audit database, a database of its own: psql connects to it
+# after the farmers are in, with what it needs from the farmer database in psql variables.
+AUDIT_TABLES = r"""
+-- Gen 1's audit tables, as g2p_ati_change_tracking makes them (models/database_config.py)
+SET client_min_messages = warning;
+CREATE TABLE IF NOT EXISTS g2p_change_log (
+  id SERIAL PRIMARY KEY, name TEXT, model_id INTEGER, model_name VARCHAR(255), model_model VARCHAR(255),
+  res_id INTEGER, user_id INTEGER, method VARCHAR(64), log_type VARCHAR(10), http_session_id INTEGER,
+  http_request_id INTEGER, create_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP, write_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  create_uid INTEGER, write_uid INTEGER);
+CREATE TABLE IF NOT EXISTS g2p_change_log_line (
+  id SERIAL PRIMARY KEY, log_id INTEGER REFERENCES g2p_change_log(id) ON DELETE CASCADE, field_id INTEGER,
+  field_name VARCHAR(255), field_description VARCHAR(255), old_value TEXT, new_value TEXT, old_value_text TEXT,
+  new_value_text TEXT, create_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP, write_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  create_uid INTEGER, write_uid INTEGER);
+CREATE INDEX IF NOT EXISTS idx_g2p_change_log_res_id ON g2p_change_log(res_id);
+CREATE INDEX IF NOT EXISTS idx_g2p_change_log_line_log_id ON g2p_change_log_line(log_id);
+RESET client_min_messages;
+
+-- What the farmer database gave: its ids, users, models and fields; and where this database's ids start
+CREATE TEMP TABLE synth_ctx AS SELECT
+  :'synth_bases'::jsonb AS bases, :'synth_users'::jsonb AS users, :'synth_models'::jsonb AS models,
+  :'synth_fields'::jsonb AS fields,
+  GREATEST((SELECT coalesce(max(id), 0) FROM g2p_change_log),
+           (SELECT last_value FROM pg_sequences WHERE schemaname = 'public' AND sequencename = 'g2p_change_log_id_seq'),
+           0) AS log_base,
+  GREATEST((SELECT coalesce(max(id), 0) FROM g2p_change_log_line),
+           (SELECT last_value FROM pg_sequences WHERE schemaname = 'public' AND sequencename = 'g2p_change_log_line_id_seq'),
+           0) AS line_base,
+  (SELECT coalesce(max(http_request_id), 0) FROM g2p_change_log) AS request_base,
+  (SELECT coalesce(max(http_session_id), 0) FROM g2p_change_log) AS session_base;
+
+CREATE FUNCTION pg_temp.synth_logs(data jsonb) RETURNS void LANGUAGE sql AS $f$
+  INSERT INTO g2p_change_log (id, name, model_id, model_name, model_model, res_id, user_id, method, log_type,
+                              http_session_id, http_request_id, create_date, write_date, create_uid, write_uid)
+  SELECT c.log_base + (e->>'id')::bigint, e->>'name', (c.models->(e->>'model')->>0)::int,
+         c.models->(e->>'model')->>1, e->>'model', (e->>'res_id')::bigint + (c.bases->>(e->>'table'))::bigint,
+         (c.users->>(e->>'user'))::int, e->>'method', e->>'log_type', c.session_base + (e->>'session')::int,
+         c.request_base + (e->>'request')::int, (e->>'at')::timestamp, (e->>'at')::timestamp,
+         (c.users->>(e->>'user'))::int, (c.users->>(e->>'user'))::int
+    FROM synth_ctx c, jsonb_array_elements(data) e
+$f$;
+
+CREATE FUNCTION pg_temp.synth_lines(data jsonb) RETURNS void LANGUAGE sql AS $f$
+  INSERT INTO g2p_change_log_line (id, log_id, field_id, field_name, field_description, old_value, new_value,
+                                   old_value_text, new_value_text, create_date, write_date, create_uid, write_uid)
+  SELECT c.line_base + (e->>'id')::bigint, c.log_base + (e->>'log_id')::bigint,
+         (c.fields->(e->>'model' || '.' || (e->>'field'))->>0)::int, e->>'field',
+         coalesce(c.fields->(e->>'model' || '.' || (e->>'field'))->>1, e->>'field'),
+         e->>'old_value', e->>'new_value', e->>'old_value_text', e->>'new_value_text',
+         (e->>'at')::timestamp, (e->>'at')::timestamp, (c.users->>(e->>'user'))::int, (c.users->>(e->>'user'))::int
+    FROM synth_ctx c, jsonb_array_elements(data) e
+$f$;
+"""
+
+# Run in the farmer database after COMMIT: what the audit part needs, as psql variables
+AUDIT_VARIABLES = """SELECT (SELECT jsonb_object_agg(tbl, base) FROM synth_base)::text AS synth_bases,
+       (SELECT jsonb_object_agg(role, id) FROM synth_users)::text AS synth_users,
+       coalesce((SELECT jsonb_object_agg(m.model, jsonb_build_array(m.id,
+                  coalesce(to_jsonb(m)->'name'->>'en_US', to_jsonb(m)->>'name')))
+                   FROM ir_model m WHERE m.model = ANY(%(models)s)), '{}')::text AS synth_models,
+       coalesce((SELECT jsonb_object_agg(f.model || '.' || f.name, jsonb_build_array(f.id,
+                  coalesce(to_jsonb(f)->'field_description'->>'en_US', to_jsonb(f)->>'field_description')))
+                   FROM ir_model_fields f WHERE f.model = ANY(%(models)s)), '{}')::text AS synth_fields
+\\gset"""
+
+
+def audit_sql(history) -> str:
+    models = "ARRAY[" + ", ".join(text(m) for m in sorted({lg["model"] for lg in history.logs})) + "]::text[]"
+    parts = ["\n-- ===== The change log: into Gen 1's audit database, given as -v audit='<connection>' ====="
+             f"\n-- {len(history.logs)} changes, {len(history.lines)} field lines",
+             AUDIT_VARIABLES.replace("%(models)s", models),
+             "\\if :{?audit}",
+             "\\echo 'Connecting to the audit database for the change log'",
+             "\\connect :audit",
+             "\\set ON_ERROR_STOP on",
+             "BEGIN;", AUDIT_TABLES]
+    for name, rows in (("synth_logs", history.logs), ("synth_lines", history.lines)):
+        for i in range(0, len(rows), 2000):
+            data = json.dumps(rows[i:i + 2000], ensure_ascii=False, separators=(",", ":"), default=str)
+            parts.append(f"SELECT pg_temp.{name}({dollar(data)}::jsonb) \\g /dev/null")
+    parts.append("""SELECT setval(pg_get_serial_sequence('g2p_change_log', 'id'), (SELECT max(id) FROM g2p_change_log)) \\g /dev/null
+SELECT setval(pg_get_serial_sequence('g2p_change_log_line', 'id'), (SELECT max(id) FROM g2p_change_log_line)) \\g /dev/null
+SELECT format('Change log: g2p_change_log ids %s to %s', log_base + 1, log_base + """ + str(len(history.logs))
+                 + """) AS done FROM synth_ctx \\gset
+\\echo :done
+COMMIT;
+\\else
+\\echo 'No audit database given (psql -v audit=...): the change log was not loaded. The farmers are in.'
+\\endif
+""")
+    return "\n".join(parts)
 
 
 def main(argv=None):
@@ -686,6 +1228,8 @@ def main(argv=None):
     ap.add_argument("--region", help="only this region (its name or code)")
     ap.add_argument("--messy", type=float, default=0.0,
                     help="share of people given one problem the migration must handle (e.g. 0.1)")
+    ap.add_argument("--no-history", action="store_true",
+                    help="no change log or update requests, only the records as they are")
     ap.add_argument("--enumerators", type=int, default=6)
     ap.add_argument("--seed", type=int, default=1, help="the same seed makes the same data")
     ap.add_argument("--out", default="synthetic-gen1.sql")
@@ -702,6 +1246,10 @@ def main(argv=None):
     Generator.male_names = sorted({p["first_name"] for p in individuals if p["gender"] == "MALE"})
     gen = Generator(args, lists, places, rng)
     gen.run(individuals, households, args.copies)
+    history = None
+    if not args.no_history:
+        history = History(gen, rng, args.messy)
+        history.run()
 
     farmers = [r for r in gen.rows["res_partner"] if not r["is_group"]]
     groups = len(gen.rows["res_partner"]) - len(farmers)
@@ -709,8 +1257,11 @@ def main(argv=None):
         "-- Made-up Gen 1 farmers (helper-scripts/synthetic-gen1), people from openg2p-data",
         f"-- Made {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M} UTC, seed {args.seed}: "
         f"{len(farmers)} people, {groups} households. Marked res_partner.comment = '{MARK}'",
-        "-- Load: psql -X -v ON_ERROR_STOP=1 -f <this file> \"<Gen 1 test database>\"   (one transaction)"])
-    write_sql(args.out, gen, header)
+        *(["-- Load: psql -X -v ON_ERROR_STOP=1 -v audit='<Gen 1 audit database>' -f <this file> \"<Gen 1 test database>\"",
+            "-- The farmers load in one transaction, then the change log in another, in the audit database",
+            "-- (left out without -v audit)"] if history else
+          ["-- Load: psql -X -v ON_ERROR_STOP=1 -f <this file> \"<Gen 1 test database>\"   (one transaction)"])])
+    write_sql(args.out, gen, header, history)
 
     if gen.cases:
         cases_path = Path(args.out).with_suffix(".cases.csv")
@@ -723,6 +1274,12 @@ def main(argv=None):
           f"{groups} households", file=sys.stderr)
     for table in TABLES:
         print(f"  {table:52} {len(gen.rows.get(table, [])):>7} rows", file=sys.stderr)
+    if history:
+        methods = collections.Counter(lg["method"] for lg in history.logs)
+        states = collections.Counter(r["state"] for r in history.requests)
+        print(f"  change log (audit database): {len(history.logs)} changes ({dict(methods)}), "
+              f"{len(history.lines)} field lines", file=sys.stderr)
+        print(f"  update requests: {dict(states)}", file=sys.stderr)
     placed = places.found
     print(f"  map points: {placed['woreda']} in their woreda, {placed['zone']} in their zone, "
           f"{placed['region']} in their region, {placed['none']} none (no shape found)", file=sys.stderr)
