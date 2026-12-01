@@ -1055,6 +1055,68 @@ END $f$;
 """
 
 
+# Odoo fills in some columns itself when it creates a record: stored computed fields, defaults and
+# the user who created it. The load writes rows straight into the tables, so Odoo never does, and
+# without them the records look wrong in Gen 1: the name search reads complete_name and finds nothing,
+# and the farmer form shows no land totals. This sets them as Odoo would, on the rows this load added
+# (ids from the table's base to base + the ids taken), and only where the column is there and empty.
+FILL_FUNCTION = r"""
+CREATE FUNCTION pg_temp.synth_fill(tbl text, col text, expr text, taken jsonb) RETURNS void LANGUAGE plpgsql AS $f$
+DECLARE lo bigint; hi bigint;
+BEGIN
+  IF to_regclass(tbl) IS NULL OR NOT EXISTS (
+       SELECT 1 FROM pg_attribute WHERE attrelid = tbl::regclass AND attname = col AND attnum > 0 AND NOT attisdropped) THEN
+    RETURN;
+  END IF;
+  SELECT b.base + 1, b.base + coalesce((taken->>synth_fill.tbl)::bigint, 0) INTO lo, hi
+    FROM synth_base b WHERE b.tbl = synth_fill.tbl;
+  EXECUTE format('UPDATE %I t SET %I = %s WHERE t.id BETWEEN $1 AND $2 AND t.%I IS NULL', tbl, col, expr, col) USING lo, hi;
+END $f$;
+"""
+
+# (table, column, SQL expression for the value; "t" is the row being filled)
+FILL = [
+    # who created it: the importer, as the change log has it
+    *[(t, c, "(SELECT id FROM synth_users WHERE role = 'importer')")
+      for t in ("res_partner", "g2p_enumerator", "g2p_group_membership", "g2p_reg_id", "g2p_phone_number",
+                "g2p_land_information", "g2p_crop_information", "g2p_livestock_information",
+                "res_partner_change_request")
+      for c in ("create_uid", "write_uid")],
+    # computed and stored: res.partner
+    ("res_partner", "complete_name", "btrim(t.name)"),
+    ("res_partner", "partner_share", "true"),  # no internal user is linked to a registrant
+    ("res_partner", "phone_sanitized", r"CASE WHEN t.phone ~ '^\+[0-9]{7,15}$' THEN t.phone END"),
+    *[("res_partner", col, f"(SELECT coalesce(sum(l.total_land_area), 0) FROM g2p_land_information l "
+                           f"WHERE l.partner_id = t.id{cond})")
+      for col, cond in (("total_land_area", ""), ("total_land_owned_area", " AND l.ownership_type = 'owner'"),
+                        ("total_land_rent_area", " AND l.ownership_type = 'tenant'"),
+                        ("total_land_crop_sharing_area", " AND l.ownership_type = 'crop_share'"))],
+    ("res_partner", "land_ownership",  # g2p_ati: owner, tenant, both (hybrid), else none
+     "(SELECT CASE WHEN bool_or(l.ownership_type = 'owner') AND bool_or(l.ownership_type = 'tenant') THEN 'hybrid' "
+     "WHEN bool_or(l.ownership_type = 'owner') THEN 'owner' WHEN bool_or(l.ownership_type = 'tenant') THEN 'tenant' END "
+     "FROM g2p_land_information l WHERE l.partner_id = t.id)"),
+    ("res_partner", "z_ind_grp_num_individuals",  # a household's members
+     "CASE WHEN t.is_group THEN (SELECT count(*) FROM g2p_group_membership m "
+     "WHERE m.\"group\" = t.id AND m.ended_date IS NULL) END"),
+    # defaults: res.partner, as Odoo and the Gen 1 modules set them on create
+    ("res_partner", "tz", "(SELECT tz FROM res_partner p WHERE p.is_registrant AND p.tz IS NOT NULL "
+                          "GROUP BY tz ORDER BY count(*) DESC LIMIT 1)"),  # the one the others have
+    ("res_partner", "color", "0"), ("res_partner", "message_bounce", "0"),
+    ("res_partner", "supplier_rank", "0"), ("res_partner", "customer_rank", "0"),
+    ("res_partner", "invoice_warn", "'no-message'"), ("res_partner", "is_published", "false"),
+    ("res_partner", "plan_to_change_car", "false"), ("res_partner", "plan_to_change_bike", "false"),
+    ("res_partner", "calendar_last_notif_ack", "now() AT TIME ZONE 'UTC'"),
+    ("res_partner", "db_import", "'no'"), ("res_partner", "imported_record_state", "'draft'"),
+    ("res_partner", "has_finance_access", "'no'"), ("res_partner", "is_consent_parent", "false"),
+    ("res_partner", "eid", "'New'"),  # g2p_enumerator's placeholder
+    # computed and stored: the other records
+    ("g2p_phone_number", "phone_sanitized", r"CASE WHEN t.phone_no ~ '^\+[0-9]{7,15}$' THEN t.phone_no END"),
+    ("g2p_group_membership", "is_ended", "t.ended_date IS NOT NULL AND t.ended_date <= now()"),
+    ("g2p_group_membership", "status", "CASE WHEN t.ended_date IS NULL OR t.ended_date > now() THEN 'active' "
+                                       "ELSE 'inactive' END"),
+]
+
+
 def sql_value(v):
     if isinstance(v, (datetime.date, datetime.datetime)):
         return v.isoformat(sep=" ") if isinstance(v, datetime.datetime) else v.isoformat()
@@ -1113,6 +1175,11 @@ def write_sql(path, gen: Generator, header, history=None):
     END IF;
   END LOOP;
 END $$;""")
+    parts.append("\n-- What Odoo fills in when it creates a record: computed fields, defaults and the creator")
+    parts.append(FILL_FUNCTION)
+    for table, col, expr in FILL:
+        if gen.rows.get(table):
+            call(f"pg_temp.synth_fill({text(table)}, {text(col)}, {dollar(expr)}, {text(taken)}::jsonb)")
     parts.append(f"""DO $$ DECLARE b bigint; BEGIN
   SELECT base INTO b FROM synth_base WHERE tbl = 'res_partner';
   RAISE NOTICE 'Made-up farmers and households: res_partner ids % to % (local id n is id %+n)',

@@ -123,6 +123,12 @@ The farmer part is loaded in one transaction. If anything fails, nothing of it i
 2. **Takes new ids.** The file numbers its rows from 1. The load adds each table's highest id, so they never collide with what's there. The same file can be loaded more than once; each load adds new people.
 3. **Inserts the rows.** The company is the database's first one, and the import source is `ODK` when the database has it. A column this database doesn't have is left out, and the load says so. Without `g2p_lock_unlock` installed, there's no `res_partner_change_request` table, and the update requests are left out with a notice.
 4. **Moves Odoo's id sequences** past the new rows, so Odoo can go on creating records.
+5. **Fills in what Odoo would.** Odoo sets some columns itself when it creates a record, and a load straight into the tables skips that. Without them the records are in the database but look wrong in Gen 1: searching by name finds nothing (the search reads `complete_name`), and a farmer shows no land totals. So the load sets, on the rows it added and only where the column is empty:
+   - **Computed fields:** `complete_name`, the land totals by ownership type and `land_ownership` (as `g2p_ati` computes them from the lands), a household's member count, `partner_share`, and `phone_sanitized` on farmers and phones; a membership's `status` and `is_ended`.
+   - **Defaults:** the time zone the other registrants have, and the values Odoo and the Gen 1 modules give a new partner (`db_import` `no`, `imported_record_state` `draft`, `has_finance_access` `no`, `eid` `New`, zero ranks and colour, and so on).
+   - **The creator:** `create_uid` and `write_uid` on every row, as the superuser that the change log says imported them.
+
+   A column this database doesn't have is skipped.
 
 It says which `res_partner` ids it added. Then, with `-v audit=...`, psql connects to the audit database and loads the change log in a second transaction:
 
@@ -164,4 +170,5 @@ To remove them, delete their records first (update requests, memberships, IDs, p
 - The migration's own reader (`farmer_profile/source.py`) read every unit made, with its households, IDs, phones, incomes, lands, crops, region-to-kebele names, language, import source and enumerator. Only the units with a `birth_year_typo` failed, one each, as they should.
 - A crop renamed in the database stopped the load, and nothing was kept.
 - History, with a `res_partner_change_request` table added (staging has no `g2p_lock_unlock`) and an empty audit database: the file loaded twice, each time with new ids in both databases. About 2,900 changes, 20,000 field lines and 100 update requests per load. Without `-v audit` the farmers loaded and the change log was left out; without the update request table they were left out with a notice.
+- What Odoo fills in: 1 Dec 2026, on a copy of a dev Gen 1 database (Odoo 17, `g2p_ati` 17.0.1.5.0). The same file was loaded there and, without this step, into the dev database itself, where Odoo then recomputed every stored computed field of the made-up records. On all 600 records, the load's values matched Odoo's for every column it sets, and on all phones and memberships. Name search found them in the Gen 1 UI. The only difference was `age_int`, which the file sets as the age on the registration date and Odoo recomputes as the age today.
 - Replaying the log forward with the history migration's `gen1_log.parse` ended at the farmer database's value for all 35,670 logged values, and every full change's old value was the value before it. The history migration's `history.Unit` found each farmer's approval and undid every change group; the only lines it couldn't use were the `fast_log` ones, as expected.
