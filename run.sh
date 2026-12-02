@@ -2,6 +2,7 @@
 # Run the migration locally, one word per step.
 #
 #   ./run.sh setup        start the local Master Data and an empty registry database (if not there)
+#   ./run.sh preflight    can every database and Master Data be reached? Reads only
 #   ./run.sh dry-run      migrate everything, then roll it back: nothing is kept
 #   ./run.sh migrate      migrate everything into the registry
 #   ./run.sh sql          write the load as migration.sql instead (the registry is only read)
@@ -79,6 +80,7 @@ case "$step" in
       docker exec -i fr-migration-target psql -X -U postgres -d registry -v ON_ERROR_STOP=1 -f - < "$file"
     fi
     ;;
+  preflight) use_local_master_data; "$HERE/dev/py.sh" preflight "$@" ;;
   health) "$HERE/dev/py.sh" health "$@" ;;
   history) "$HERE/dev/py.sh" history "$@" ;;
   status) "$HERE/dev/py.sh" migrate --status ;;
@@ -106,6 +108,6 @@ case "$step" in
     ;;
   reset) "$HERE/dev/target-db.sh" reset 2>&1 | grep -v NOTICE ;;
   test) "$HERE/dev/test.sh" "$@" ;;
-  help|-h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' ;;
+  help|-h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) echo "unknown step: $step (./run.sh help)" >&2; exit 2 ;;
 esac

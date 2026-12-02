@@ -22,7 +22,7 @@ source "$(dirname "$0")/env.sh"
 
 command=${1:?usage: dev/py.sh migrate|verify [arguments]}
 shift
-case "$command" in migrate|verify|health|history) ;; *) echo "unknown command $command: migrate, verify, health or history" >&2; exit 2;; esac
+case "$command" in migrate|verify|health|history|preflight) ;; *) echo "unknown command $command: migrate, verify, health, history or preflight" >&2; exit 2;; esac
 
 SOURCE_CONTAINER=${SOURCE_CONTAINER:-fp-db}
 SOURCE_DB=${SOURCE_DB:-odk_a}

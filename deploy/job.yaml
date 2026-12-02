@@ -1,39 +1,12 @@
 # The migration as a one-off Kubernetes Job in the registry's namespace.
 # Not part of the Helm chart: it runs when someone decides to, not on every deploy.
 #
-# 1. Build and push the image (Dockerfile, --build-arg REGISTRY_IMAGE=<the registry's staff-api image>).
-# 2. Create the secret with both connection strings (never commit it):
-#      kubectl -n <ns> create secret generic farmer-profile-migration \
-#        --from-literal=SOURCE_DSN='host=<odoo db host> port=5432 dbname=<odoo db> user=<read-only user> password=<...>' \
-#        --from-literal=TARGET_DSN='postgresql+psycopg2://<registry user>:<...>@<registry db host>:5432/<registry db>'
-#    The source user should be read-only; the migration also opens its session read-only.
-#    Master Data: set MDS_API_URL and MDS_TOKEN_URL below as the registry's chart has them
-#    (global.masterDataApiUrl, global.masterDataTokenUrl), MDS_CLIENT_ID to global.authClientId,
-#    and add MDS_CLIENT_SECRET to the secret:  --from-literal=MDS_CLIENT_SECRET='<the client's secret>'
-#    Only codes and locations Master Data has are migrated; a run without MDS_API_URL refuses to start.
-#    Gen2's ID generator: add its database to the secret, a user with SELECT, INSERT, UPDATE on id_pool_farmer:
-#      --from-literal=IDGEN_DSN='host=<id generator db host> port=5432 dbname=<its db> user=<...> password=<...>'
-#    Farmer profile's audit database, read-only, for history.py:
-#      --from-literal=AUDIT_DSN='host=<audit db host> port=5432 dbname=<its db> user=<read-only user> password=<...>'
-# 3. Run the steps of README "Running the migration, start to finish", in its order, one Job each:
-#    set the image and that step's args below, then  kubectl -n <ns> apply -f job.yaml
-#    Follow it:                                       kubectl -n <ns> logs -f job/farmer-profile-migration
-#    Before the next step:                            kubectl -n <ns> delete job farmer-profile-migration
-#    Pausing and restarting Gen2's number allocation (steps 3 and 8) is done on the registry, not here.
-#    A load refuses while a Farmer ID it would load is not reserved (steps 3 and 4).
-# 4. Get the run folders (log, Excel report, issues.csv) from the volume, e.g. with a
-#    pod that mounts the claim:           kubectl -n <ns> cp <pod>:/out ./migration-runs
-#
-# To go on after a stop, a crash or a fix: delete the Job and apply it again. What is
-# already in is skipped.
-# Changes in farmer profile after the migration: the same, later. A run with --all updates
-# what changed, sets what is gone INACTIVE, and lists conflicts (households edited in the
-# registry too: not touched). Conflicts end the run with exit code 3, so the Job shows Failed:
-# see the sheet Conflicts, and settle them, one or more households at a time:
-#   ["migrate.py", "--resolve", "household-12", "solo-40"]    keep the registry as it is
-#   ["migrate.py", "--overwrite", "household-12", "solo-40"]  write farmer profile over the registry's edits
-# The Job shows as Failed when households failed (exit code 3: the
-# rest is in) and when it stopped early (exit code 1): its log's summary says which.
+# How to run it, step by step: docs/runbooks/kubernetes-job.md. In short:
+# - the image is built on the registry's staff-api image (Dockerfile);
+# - the connection strings and the Master Data client secret are in the secret
+#   farmer-profile-migration (never committed); the Master Data URLs and client below;
+# - each step is one Job: the same manifest with that step's args, deleted before the next;
+# - the run folders (log, reports) are on the volume, at /out.
 # Only one run works at a time. TARGET_DSN must reach Postgres directly: the lock that
 # ensures it does not survive PgBouncer's transaction pooling.
 apiVersion: v1
@@ -65,7 +38,8 @@ spec:
       containers:
         - name: migrate
           image: REGISTRY/farmer-profile-migration:TAG
-          # The steps, in order (README, "Running the migration, start to finish"):
+          # The steps, in order (docs/runbooks/kubernetes-job.md, part C):
+          #   ["preflight.py"]
           #   ["migrate.py", "--limit", "100", "--dry-run"]
           #   ["migrate.py", "--check-ids"]
           #   (pause Gen2's number allocation)

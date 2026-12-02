@@ -30,7 +30,7 @@ We propose using a controlled ETL pipeline to migrate data from the Gen1 Odoo Fa
 - Progress and issues are kept in audit tables in the Gen2 database, written with the records, so a stopped run resumes where it left off.
 - Running the migration again after the full load brings Gen1's changes (see "Changes in Gen1 after the migration" below).
 - Only one run works at a time, and a different Gen1 database is refused.
-- Every farmer keeps their Gen1 Farmer ID. Every Gen1 number is reserved in Gen2's ID generator before the load, so Gen2 never gives it to someone else; a load refuses while one it would load is not reserved (README, "Farmer IDs").
+- Every farmer keeps their Gen1 Farmer ID. Every Gen1 number is reserved in Gen2's ID generator before the load, so Gen2 never gives it to someone else; a load refuses while one it would load is not reserved ([reference, Farmer IDs](reference.md#farmer-ids)).
 - `ON CONFLICT DO NOTHING` will prevent duplicate insertion.
 - Dry-run mode will execute the migration and roll back all changes.
 - Invalid and unmapped values will be recorded in issue reports.

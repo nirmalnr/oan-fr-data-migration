@@ -189,7 +189,7 @@ How long evidence with personal data is kept, and where, is to be decided.
 ```
 
 `health` ends with 0 when green or amber, 3 when something blocks sign-off, and 1 when
-it couldn't measure. See the README's "Health report" for what each part means.
+it couldn't measure. See [Health report](../reference.md#health-report) for what each part means.
 
 **A green or amber report is not sign-off by itself:** it doesn't include the sample
 check, the acceptance test or the documents checks.

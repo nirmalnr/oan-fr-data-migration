@@ -9,9 +9,11 @@
 #   docker build --build-arg REGISTRY_IMAGE=<the registry's staff-api image:tag> \
 #     -t <registry>/farmer-profile-migration:<tag> .
 #
-# Run (README.md, deploy/job.yaml): it takes only addresses.
+# Run (docs/runbooks/): it takes only addresses.
 #   SOURCE_DSN  farmer profile's Odoo database (read only), libpq form
+#   AUDIT_DSN   farmer profile's audit database (read only), libpq form: history.py
 #   TARGET_DSN  the registry database, SQLAlchemy form (postgresql+psycopg2://...)
+#   IDGEN_DSN   Gen2's ID generator database, libpq form: the farmer number pool
 #   MDS_API_URL, MDS_TOKEN_URL, MDS_CLIENT_ID, MDS_CLIENT_SECRET
 #               the Master Data Service: only codes and locations it has are migrated
 #   /out        a volume: one folder per run with the log and the reports
@@ -34,6 +36,6 @@ WORKDIR /migration
 ENV PYTHONPATH=/migration PACK_ROOT=/pack/packs REPORT_DIR=/out PYTHONUNBUFFERED=1
 VOLUME /out
 
-# migrate.py (default) or verify.py:  docker run ... <image> verify.py
+# preflight.py, migrate.py, verify.py, health.py, history.py:  docker run ... <image> verify.py
 ENTRYPOINT ["python"]
 CMD ["migrate.py", "--help"]
