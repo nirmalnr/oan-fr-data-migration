@@ -1,320 +1,254 @@
 # Runbook: the migration as a Kubernetes Job
 
-Moves farmer profile (Gen1) into the Farmer Registry (Gen2) by running the
-migration image as a one-off Job in the registry's own Kubernetes namespace.
-The Job runs inside the cluster, so it reaches the registry's databases and
-Master Data by their cluster addresses, it keeps going if your laptop
-disconnects, and its reports stay on a volume in the cluster.
+Moves farmer profile (Gen1) into the Farmer Registry (Gen2). Each step runs
+the migration image once, as a Job in the registry's namespace, so it reaches
+Gen2's databases and Master Data from inside the cluster.
 
-Use [the VM runbook](vm-docker.md) instead when a VM can reach every database
-and Master Data, and you'd rather run plain `docker run` commands.
+- You set the environment once (step 1). After that, every command is copied
+  as it is: nothing to edit.
+- The values below are **OAN staging's**, read from `oan-helm`. For
+  production, change step 1 only.
+- Do it all on staging first, with a recent copy of Gen1. That rehearsal tells
+  you how long the window must be, and what to fix in Gen1 before production.
 
-Follow it top to bottom. Do all of it on **staging first** (part B), then on
-production. Write down what each step printed in the [run record](#run-record)
-at the end.
+**Contents:** [Before you start](#before-you-start) ·
+[Setup](#setup) (steps 1–6) · [The load](#the-load) (steps 7–16) ·
+[Getting the reports](#getting-the-reports) · [Later runs](#later-runs) ·
+[If something goes wrong](#if-something-goes-wrong) ·
+[Exit codes](#exit-codes) · [Run record](#run-record)
 
-- [A. Prepare](#a-prepare)
-- [B. Rehearse on staging](#b-rehearse-on-staging)
-- [C. The load](#c-the-load)
-- [D. When something goes wrong](#d-when-something-goes-wrong)
-- [E. Later runs](#e-later-runs)
-- [F. The results](#f-the-results)
+## Before you start
 
-## A. Prepare
-
-Days before the load. Nothing here changes Gen1 or Gen2.
-
-### A0. OAN staging, as deployed
-
-From the deployment repository (`oan-helm`: `environments/staging/values/farmer.yaml`,
-the farmer chart rendered with it, `environments/staging/endpoints.yaml`). Check
-them against the cluster; production has no values in `oan-helm` yet, so find
-its own.
-
-| What | Staging |
+| You need | From |
 |---|---|
-| The registry's release, namespace | `farmer-registry`, namespace `farmer` |
-| Postgres (every Gen2 database, no PgBouncer) | `commons-postgresql.commons.svc.cluster.local:5432`, in the cluster only |
-| The registry's database, user, password | `farmer_registry`, `farmer_registry_user`, Secret `farmer-registry` key `farmer-registry-db-user` |
-| The ID generator's database, user, password | `farmer_registry_idgenerator`, `farmer_registry_idgenerator_user`, Secret `farmer-registry-idgenerator` key `farmer-registry-idgenerator-db-user` |
-| Master Data API | `http://commons-services-master-data-api.commons.svc.cluster.local` (public: `https://master-data.qa.oanstaging.com`) |
-| Keycloak token URL | `https://keycloak.qa.oanstaging.com/realms/staff/protocol/openid-connect/token` |
-| The scheduler's Deployment, replicas | `farmer-registry-celery-beat-producer`, 1 |
-| The registry's images | A private AWS ECR (account `379220350808`, `ap-south-1`). The namespace's `default` ServiceAccount pulls them with `farmer-registry-ecr-pull-secret` |
-| How it is deployed | Rancher or Jenkins, by hand. No Argo CD: nothing changes the cluster by itself |
-| Farmer profile (Gen1) | Not in `oan-helm`: ask Gen1's admins |
+| `kubectl` on your machine, in the registry's namespace: create Jobs, Pods and Secrets, read Secrets, scale Deployments | The cluster's admins |
+| `docker`, `aws`, `python3`, and pull and push access to the image registry (staging: AWS ECR, account `379220350808`, `ap-south-1`) | The cluster's admins |
+| Gen1's database and its audit database (the change log): host, port, name, a **read-only** user, reachable **from the cluster** | Gen1's admins |
+| A way to back up and restore Gen2's two databases | The database admins |
+| A window when nobody uses Gen2, and nobody upgrades the registry from Rancher or Jenkins | The project, the cluster's admins |
+| Agreement that the registry's scheduler is stopped for the window: it pauses every scheduled job of the registry | The cluster's admins |
 
-The cluster is one node: the Job runs beside every registry and the shared
-Postgres. Run it outside busy hours on staging too.
+## Setup
 
-### A1. What you need
+Once per environment, days before the load. Nothing here changes Gen1 or
+Gen2.
 
-| What | From | For |
-|---|---|---|
-| `kubectl` access to the registry's namespace: create Jobs, Pods and Secrets, scale Deployments | The cluster's admins | Everything below |
-| Pull access to the registry's own images (staging: ECR), and push access to a repository the cluster can pull from (staging: a repository in the same ECR account that the cluster's ECR role may read) | The cluster's admins | A3 |
-| Farmer profile's database: host, port, name, a **read-only** user | Gen1's admins | `SOURCE_DSN` |
-| Farmer profile's audit database (its change log; Odoo's `log_db.db.*` system parameters say where): host, port, name, a read-only user | Gen1's admins | `AUDIT_DSN` |
-| The registry's database: host, port, name, user. **Postgres directly**, not PgBouncer | The registry's Helm values or admins | `TARGET_DSN` |
-| The ID generator's database: host, port, name, a user with `SELECT`, `INSERT`, `UPDATE` on `id_pool_farmer` | The same | `IDGEN_DSN` |
-| Master Data: API URL, Keycloak token URL, the registry's client ID and secret | The registry's Helm values (`global.masterDataApiUrl`, `global.masterDataTokenUrl`, `global.authClientId`) | `MDS_*` |
-| A way to take and restore backups of the registry's and the ID generator's databases | The database admins | C3, D2 |
-| A time window when nobody uses Gen2 | The project | C |
+### 1. The environment
 
-The Job runs in the cluster: **the cluster must be able to reach Gen1's two
-databases.** Gen2's databases and Master Data already are. A7 checks this.
-
-### A2. Set up your shell
-
-Every command below uses these. Set them in each new terminal:
+Paste into your terminal, filling in the `<...>`. Paste it again in every new
+terminal.
 
 ```sh
-export NS=<the registry's namespace>        # staging: farmer
 cd <a checkout of this repository, at the commit you run>
+
+# OAN staging (oan-helm, environments/staging). For production, change these.
+export NS=farmer                                                  # the registry's namespace
+export BEAT=farmer-registry-celery-beat-producer                  # the registry's scheduler
+export BEAT_REPLICAS=1                                            # its replicas, checked in step 6
+export PG=commons-postgresql.commons.svc.cluster.local            # Gen2's Postgres, from inside the cluster
+export MDS_API_URL=http://commons-services-master-data-api.commons.svc.cluster.local
+export MDS_TOKEN_URL=https://keycloak.qa.oanstaging.com/realms/staff/protocol/openid-connect/token
+export MDS_CLIENT_ID=commons-services-staff-portal                # the registry's own Master Data client
+export ECR=379220350808.dkr.ecr.ap-south-1.amazonaws.com
+export IMAGE=$ECR/<repository>/farmer-profile-migration:<tag>    # the image built in step 3
 ```
 
-The helpers. Paste them into the terminal:
+### 2. The helpers
+
+Paste into the same terminal:
 
 ```sh
-# Run one step as the Job, wait for it, show its exit code.
+# Run one step as a Job, follow its log, print its exit code.
 #   run_step '["migrate.py", "--check-ids"]'
 run_step() {
   kubectl -n "$NS" delete job farmer-profile-migration --ignore-not-found --wait
-  sed "s|^\( *\)args: .*|\1args: $1|" deploy/job.yaml | kubectl -n "$NS" apply -f -
+  sed -e "s|^\( *\)args: .*|\1args: $1|" \
+      -e "s|^\( *\)image: .*|\1image: $IMAGE|" \
+      -e "s|value: http://commons-services-master-data-api.*|value: $MDS_API_URL|" \
+      -e "s|value: https://KEYCLOAK/.*|value: $MDS_TOKEN_URL|" \
+      -e "s|value: REGISTRY_CLIENT_ID|value: $MDS_CLIENT_ID|" \
+      deploy/job.yaml | kubectl -n "$NS" apply -f -
   kubectl -n "$NS" logs -f job/farmer-profile-migration --pod-running-timeout=10m
   sleep 5
   echo "exit code: $(kubectl -n "$NS" get pods -l job-name=farmer-profile-migration \
     -o jsonpath='{.items[0].status.containerStatuses[0].state.terminated.exitCode}')"
 }
 
-# One SQL statement on a database whose connection string is in the Job's secret.
+# One SQL statement, read-only, on a database of the migration's secret.
 #   sql TARGET_DSN "SELECT count(*) FROM g2p_register_farmers"
 sql() {
   dsn=$(kubectl -n "$NS" get secret farmer-profile-migration -o jsonpath="{.data.$1}" | base64 -d | sed 's/+psycopg2//')
   kubectl -n "$NS" run "sql-$RANDOM" --rm -i --quiet --restart=Never --image=postgres:15-alpine \
-    --env="DSN=$dsn" -- sh -c 'psql "$DSN" -X -At -c "$1"' sh "$2"
+    --env="DSN=$dsn" --env="PGOPTIONS=-c default_transaction_read_only=on" \
+    -- sh -c 'psql "$DSN" -X -At -c "$1"' sh "$2"
 }
+
+# A value of a Secret in the namespace.
+secret() { kubectl -n "$NS" get secret "$1" -o jsonpath="{.data.$2}" | base64 -d; }
 ```
 
-`run_step` deletes the last step's Job and starts the new one from
-`deploy/job.yaml` with only its `args` changed, so you never edit the file per
-step. It takes the step's arguments as the JSON list `args:` takes.
+`run_step` fills `deploy/job.yaml` with step 1's values and the step's
+arguments, and applies it. The file itself is never edited.
 
-### A3. Build the image
+### 3. Build the image
 
 The image must be built on **the staff-api image the registry runs now**: the
-migration writes through that image's models. Find it:
+migration writes through that image's models.
 
 ```sh
-kubectl -n "$NS" get deploy -o custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[*].image | grep -i staff
+REGISTRY_IMAGE=$(kubectl -n "$NS" get deploy -o jsonpath='{range .items[*]}{.spec.template.spec.containers[0].image}{"\n"}{end}' | grep /staff-api)
+echo "$REGISTRY_IMAGE"
+
+aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin "$ECR"
+docker build --build-arg REGISTRY_IMAGE="$REGISTRY_IMAGE" -t "$IMAGE" .
+docker push "$IMAGE"
 ```
 
-Build on it and push. For ECR, sign in first:
-`aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin 379220350808.dkr.ecr.ap-south-1.amazonaws.com`.
+**Go on when** `echo` printed one image and the push succeeded. Write both
+images in the run record.
+
+**If** the registry is upgraded before the load, build again.
+
+### 4. The secret
+
+Gen2's passwords come from the registry's own Secrets, without being shown.
+Gen1's you type in.
 
 ```sh
-docker build --build-arg REGISTRY_IMAGE=<the staff-api image above> -t <your registry>/farmer-profile-migration:<tag> .
-docker push <your registry>/farmer-profile-migration:<tag>
-```
+REG_PW=$(secret farmer-registry farmer-registry-db-user | python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.stdin.read(), safe=""))')
+IDGEN_PW=$(secret farmer-registry-idgenerator farmer-registry-idgenerator-db-user)
 
-Write both images in the run record. If the registry is upgraded before the
-load, build again on the new one.
-
-The Job runs as the namespace's `default` ServiceAccount, so it pulls with the
-same credentials as the registry. On staging, ECR has refused a new repository
-before (`oan-helm` `docs/ecr-pull-access.md`): if the pod shows
-`ImagePullBackOff`, the admins must let the cluster's ECR role read the new
-repository.
-
-### A4. The secret
-
-The Gen2 passwords are in the registry's own Secrets (A0). Read them into
-your shell, without printing them:
-
-```sh
-REG_PW=$(kubectl -n "$NS" get secret farmer-registry -o jsonpath='{.data.farmer-registry-db-user}' | base64 -d)
-IDGEN_PW=$(kubectl -n "$NS" get secret farmer-registry-idgenerator -o jsonpath='{.data.farmer-registry-idgenerator-db-user}' | base64 -d)
-```
-
-Fill in the rest, then run it. The passwords stay in the cluster:
-
-```sh
 kubectl -n "$NS" create secret generic farmer-profile-migration \
-  --from-literal=SOURCE_DSN='host=<gen1 db host> port=5432 dbname=<gen1 db> user=<read-only user> password=<...>' \
-  --from-literal=AUDIT_DSN='host=<audit db host> port=5432 dbname=<audit db> user=<read-only user> password=<...>' \
-  --from-literal=TARGET_DSN="postgresql+psycopg2://farmer_registry_user:$REG_PW@commons-postgresql.commons.svc.cluster.local:5432/farmer_registry" \
-  --from-literal=IDGEN_DSN="host=commons-postgresql.commons.svc.cluster.local port=5432 dbname=farmer_registry_idgenerator user=farmer_registry_idgenerator_user password=$IDGEN_PW" \
-  --from-literal=MDS_CLIENT_SECRET='<the registry client secret>'
+  --from-literal=SOURCE_DSN="host=<gen1 db host> port=5432 dbname=<gen1 db> user=<read-only user> password='<...>'" \
+  --from-literal=AUDIT_DSN="host=<audit db host> port=5432 dbname=<audit db> user=<read-only user> password='<...>'" \
+  --from-literal=TARGET_DSN="postgresql+psycopg2://farmer_registry_user:$REG_PW@$PG:5432/farmer_registry" \
+  --from-literal=IDGEN_DSN="host=$PG port=5432 dbname=farmer_registry_idgenerator user=farmer_registry_idgenerator_user password='$IDGEN_PW'" \
+  --from-literal=MDS_CLIENT_SECRET="$(secret commons-services-staff-portal client_secret)"
+unset REG_PW IDGEN_PW
 ```
 
-The two Gen2 lines are staging's (A0). A password with `@`, `:` or `/` in it
-must be written `%40`, `%3A`, `%2F` in `TARGET_DSN` (a URL). In the others,
-quote it: `password='p@ss word'`. The registry's user owns its tables; ask the
-admins whether the ID generator's user may be used, or for one with `SELECT`,
-`INSERT`, `UPDATE` on `id_pool_farmer` only.
+To change it later: `kubectl -n "$NS" delete secret farmer-profile-migration`,
+then create it again.
 
-### A5. `deploy/job.yaml`
-
-Set, in your checkout:
-
-- `image:` the image from A3.
-- `MDS_API_URL`, `MDS_TOKEN_URL`, `MDS_CLIENT_ID` under `env:`, as the
-  registry's Helm values have them (staging: A0).
-
-### A6. The registry's scheduler
-
-Gen2 gives farmer numbers from a scheduled job,
-`functional_id_allocation_beat_producer`, in the registry's Celery beat
-Deployment (staging: `farmer-registry-celery-beat-producer`, 1 replica). The
-load pauses it. Check its name and replicas:
-
-```sh
-kubectl -n "$NS" get deploy | grep -i beat
-export BEAT=<its name>                      # staging: farmer-registry-celery-beat-producer
-kubectl -n "$NS" get deploy "$BEAT" -o jsonpath='{.spec.replicas}{"\n"}'
-```
-
-Write the replicas in the run record. **To confirm with the cluster's admins:**
-that scaling it to 0 for the window is acceptable (it pauses every scheduled
-job of the registry). Nothing scales it back by itself on OAN (no Argo CD), but
-an upgrade of the registry's release from Rancher or Jenkins would: agree that
-there is none during the window.
-
-### A7. Preflight
-
-Checks, from inside the cluster, that every database and Master Data can be
-reached. It reads only:
+### 5. Preflight
 
 ```sh
 run_step '["preflight.py"]'
 ```
 
-Every line should say `OK`, and the exit code 0. A `FAILED` line says what went
-wrong: a host the cluster can't reach, a wrong password, a missing table.
+It reads only. **Go on when** every line says `OK` and the exit code is 0.
 
-### A8. Gen2 as the migration expects it
+**If** a line says `FAILED`, it says why: a host the cluster can't reach (for
+Gen1, the network must be opened), a wrong password, a missing table.
 
-The first load assumes Gen2 has **no farmers of its own** and gives
-**10-digit farmer numbers**:
+### 6. Gen2 is ready
 
 ```sh
 sql TARGET_DSN "SELECT count(*) FROM g2p_register_farmers"
 sql IDGEN_DSN "SELECT length(id_value), status, count(*) FROM id_pool_farmer GROUP BY 1, 2 ORDER BY 1, 2"
+kubectl -n "$NS" get deploy "$BEAT" -o jsonpath='{.spec.replicas}{"\n"}'
 ```
 
-The first should be 0 (preflight showed it too). In the second, every number
-should have 10 digits. If not, stop: these are set when Gen2 is deployed, not
+**Go on when:**
+- the first prints 0: Gen2 has no farmers of its own;
+- the second shows only length 10: Gen2 gives 10-digit farmer numbers, like Gen1;
+- the third prints `BEAT_REPLICAS` of step 1. If not, correct step 1: step 15
+  puts the scheduler back to it.
+
+**If** the first two aren't so, stop: they are set when Gen2 is deployed, not
 by the migration.
 
-## B. Rehearse on staging
+## The load
 
-Do all of part C on staging, with a recent copy of Gen1's two databases. It
-shows, before production:
+One sitting. Steps 10 to 15 are the **window**: Gen2's scheduler is stopped,
+and farmers without a Farmer ID have a `TEMP-` placeholder until step 15.
+Whatever happens in it, **do step 15 before you leave**.
 
-- that the steps work in this cluster, end to end;
-- how long each step takes: plan the production window from it;
-- what the reports flag: problems in Gen1 to fix before the real load
-  (`farmer-ids.csv`, the issues, failed households).
-
-Then restore staging's registry, if it should be empty again (D2), and do part
-C on production.
-
-## C. The load
-
-One sitting. Steps C4 to C9 are one window: Gen2's scheduled jobs are paused
-throughout, and farmers without a Farmer ID have a `TEMP-` placeholder until
-C9.
-
-### C1. Try it
+### 7. Dry run
 
 ```sh
 run_step '["migrate.py", "--limit", "100", "--dry-run"]'
 ```
 
-Exit code 0. Nothing is kept. Look at the report (F1): its issues (`dropped`: a value not in Master Data, left
-empty) are what the real load will do to these
-100 farmers.
+Nothing is kept. **Go on when** the exit code is 0 and the report holds no
+surprise ([Getting the reports](#getting-the-reports)): its issues are what the
+load will do to these 100 farmers, e.g. `dropped`, a value Master Data doesn't
+have, left empty.
 
-### C2. Check the Farmer IDs
+### 8. Check the Farmer IDs
 
 ```sh
 run_step '["migrate.py", "--check-ids"]'
 ```
 
-- Exit code 0: go on.
-- Exit code 3: `farmer-ids.csv` (F1) lists Farmer IDs that would hold back the
-  load (`holds_back_the_load` = `yes`): repeated, someone else's in Gen2, or not
-  `FR-` and the person's `unique_id`. Have them fixed in Gen1, then run C2
-  again.
+**Go on when** the exit code is 0.
 
-Rows with `holds_back_the_load` = `no` are Farmer IDs of another shape,
-carried over as they are: worth telling Crop and Livestock about.
+**If** it is 3, `farmer-ids.csv` lists the Farmer IDs that would hold back the
+load (`holds_back_the_load` = `yes`): repeated, someone else's in Gen2, or not
+`FR-` and the person's `unique_id`. Have them fixed in Gen1, and run step 8
+again. Rows with `no` are Farmer IDs of another shape, carried over as they
+are: tell Crop and Livestock about them.
 
-### C3. Before the window
+### 9. Freeze and back up
 
-- Nobody uses Gen2 from now until C10, and nobody upgrades the registry's
-  release (Rancher, Jenkins): it would start the scheduler again. Decide whether Gen1 is frozen too: if
-  it isn't, what changes during the load comes with the next run (part E).
-- **Back up** the registry's database and the ID generator's database, with
-  the database admins' usual tool. These are the way back (D2). Write where
-  they are in the run record. OAN's own practice is a `pg_dump` of each
-  database (`oan-helm` `docs/commons-upgrades.md`); staging's Postgres was
-  killed during dumps while its memory limit was 1 GiB (it is 8 GiB now).
+- Tell users Gen2 is closed until step 16, and the admins that the registry is
+  not to be upgraded. Decide whether Gen1 is frozen too: if not, what changes
+  in it during the load comes with the next run.
+- **Back up** the databases `farmer_registry` and `farmer_registry_idgenerator`
+  (OAN's practice: `pg_dump` of each). They are the way back. Write where they
+  are in the run record.
 
-### C4. Pause Gen2's number allocation
+### 10. Stop Gen2's number allocation
 
 ```sh
 kubectl -n "$NS" scale deploy "$BEAT" --replicas=0
-```
-
-Then wait until no number is being given out. Repeat until it prints 0:
-
-```sh
 sql TARGET_DSN "SELECT count(*) FROM g2p_functional_id_generation_queue WHERE id_allocation_status = 'PROCESSING'"
 ```
 
-### C5. Reserve the Gen1 numbers
+**Go on when** the count is 0. Repeat the `sql` line until it is.
+
+### 11. Reserve Gen1's numbers
 
 ```sh
 run_step '["migrate.py", "--reserve-ids", "--allocation-paused"]'
 ```
 
-Exit code 0. The log ends with the counts: numbers added as `TAKEN`, numbers
-that were `AVAILABLE` and are now `TAKEN`, numbers already `TAKEN`. To see them
-first without keeping anything, run it with `"--dry-run"` added.
+Marks every Gen1 farmer number `TAKEN` in Gen2's ID generator, so Gen2 never
+gives it to someone else. **Go on when** the exit code is 0. The log ends with
+the counts: write them in the run record.
 
-### C6. Load
+### 12. Load
 
 ```sh
 run_step '["migrate.py", "--all", "--batch-size", "500"]'
 ```
 
-| Exit code | Meaning | What to do |
+| Exit code | Meaning | Then |
 |---|---|---|
 | 0 | Every household is in | Go on |
-| 3 | The rest is in; some households failed (or, on a later run, are conflicts) | Look at the sheet Failed households (F1). Fix them in Gen1 and run C6 again: only they are tried again. Or go on and fix them in a later run |
-| 1 | It stopped: the end of its log says why (a database away, a missing column, too many failures, a refusal) | Fix the cause and run C6 again: what is in is skipped |
-
-A load that refuses at the start ("not reserved in Gen2's ID generator")
-wrote nothing: do C4 and C5, then C6 again.
+| 3 | The rest is in; some households failed | Go on, and fix them in Gen1 for a later run (sheet Failed households). Or fix them now and run step 12 again: only they are tried again |
+| 1 | It stopped: the end of its log says why | Fix the cause and run step 12 again: what is in is skipped |
 
 To stop it: `kubectl -n "$NS" delete job farmer-profile-migration`. It
-finishes its batch and writes its reports (up to two minutes). C6 again goes
-on from there.
+finishes its batch first (up to two minutes). Step 12 again goes on from
+there.
 
-### C7. Check the load
+### 13. Check the load
 
 ```sh
 run_step '["verify.py"]'
 run_step '["health.py"]'
 ```
 
-- `verify.py`: exit code 0. 1 means a check failed: see `verify-report.xlsx`.
-- `health.py`: exit code 0 (green or amber). 3 means something is red, which
-  blocks sign-off: `health-report.xlsx`, explained sheet by sheet in
-  [reading-the-reports.md](../quality-assessment/reading-the-reports.md).
+**Go on when** `verify.py` exits 0, and `health.py` exits 0 (green or amber).
 
-### C8. Record history
+**If** `verify.py` exits 1, a check failed: `verify-report.xlsx`. If
+`health.py` exits 3, something is red and blocks sign-off: `health-report.xlsx`,
+explained in [reading-the-reports.md](../quality-assessment/reading-the-reports.md).
+Decide with the project whether to go on, or go back
+([If something goes wrong](#if-something-goes-wrong)).
+
+### 14. Record history
 
 ```sh
 run_step '["history.py", "plan"]'
@@ -322,86 +256,41 @@ run_step '["history.py", "apply"]'
 run_step '["history.py", "validate"]'
 ```
 
-`plan` writes nothing: it says what `apply` will do. `apply` can be run again
-safely. `validate`: exit code 0. Its `left-out.csv` lists households left out,
-and why.
+`plan` writes nothing; `apply` can be run again. **Go on when** `validate`
+exits 0. `left-out.csv` lists the households whose history was left out, and
+why.
 
-### C9. Start the allocation again
+### 15. Start Gen2's number allocation again
 
 ```sh
-kubectl -n "$NS" scale deploy "$BEAT" --replicas=<the replicas from A6>
+kubectl -n "$NS" scale deploy "$BEAT" --replicas="$BEAT_REPLICAS"
 ```
 
 Gen2 now gives a number to every farmer without a Farmer ID, and computes the
-completion scores. Follow the queues until nothing is waiting:
+completion scores. Follow it:
 
 ```sh
 sql TARGET_DSN "SELECT id_allocation_status, count(*) FROM g2p_functional_id_generation_queue GROUP BY 1"
 sql TARGET_DSN "SELECT compute_status, count(*) FROM g2p_completion_score_computation_queue GROUP BY 1"
 ```
 
-### C10. Check again
+**Go on when** neither shows `PENDING` or `PROCESSING` any more. Rows
+`FAILED` are farmers or scores Gen2 couldn't finish: step 16 counts them.
+
+### 16. Final check
 
 ```sh
 run_step '["health.py"]'
 ```
 
-Nothing red. Run health now shows the numbers given out and the scores
-computed. Gen2 can be used.
+**Done when** the exit code is 0: nothing red, the numbers given out and the
+scores computed. Gen2 can be opened again.
 
-## D. When something goes wrong
+## Getting the reports
 
-### D1. Stopping inside the window
-
-Whatever happens between C4 and C9, **do C9 before you walk away**: the
-registry's scheduled jobs stay paused until you do. Loaded farmers without a
-Farmer ID then get their numbers; the rest of the load can follow later (C6
-goes on where it stopped). Numbers reserved in C5 stay reserved, which is
-harmless.
-
-### D2. Going back
-
-The migration has no undo. To put Gen2 back as it was, restore the registry's
-database and the ID generator's database from the backups of C3, both, then do
-C9. Restoring loses everything written to them since the backups, which is why
-nobody uses Gen2 in the window.
-
-### D3. Common problems
-
-| Seen | Cause | What to do |
-|---|---|---|
-| `FAILED SOURCE_DSN ... could not connect` in preflight | The cluster can't reach Gen1 | Open the network path, or restore a copy of Gen1 the cluster can reach |
-| `another migration run is active` | One run at a time | Wait for it, or delete its Job |
-| `IDGEN_DSN is not set` / `not reserved in Gen2's ID generator` | C5 was skipped, or the secret has no `IDGEN_DSN` | C4, C5, then C6 |
-| `--reserve-ids` asks for `--allocation-paused`, or says rows are `PROCESSING` | Allocation isn't paused yet | C4, wait, C5 |
-| `would write over it. Remove those requests first` | A farmer with a Farmer ID also waits for a number in Gen2's queue | Remove those queue rows, then `run_step '["migrate.py", "--finalize-only"]'` |
-| `was migrated from another farmer profile database` | `SOURCE_DSN` points at another Gen1 than the last run | Check it. If it is the same data, add `"--accept-source", "<uuid>"` as the message says |
-| `SchemaMismatch` | The image was built on another registry version than the one running | A3 again, on the running image |
-| The pod stays `Pending` or `ImagePullBackOff` | The volume or the image | `kubectl -n "$NS" describe pod -l job-name=farmer-profile-migration` |
-
-## E. Later runs
-
-While Gen1 is still used, the same steps bring its changes into Gen2: what is
-new is added, what changed is written over, what is gone is set inactive.
-Before each, check the registry's image hasn't changed (A3), then:
-
-| Step | What differs |
-|---|---|
-| A7 | Preflight |
-| C2 | Also finds a new Farmer ID that another farmer has in Gen2 |
-| C3, C4, C5 | Back up, pause, reserve: reserves the numbers Gen1 gave since. Without it, the load refuses as soon as there is one |
-| C6 | Ends with exit code 3 when households are **conflicts**: changed in Gen1 and edited in Gen2 since. Nothing of them is touched. For each, decide, then `run_step '["migrate.py", "--resolve", "household-12"]'` (keep Gen2 as it is) or `run_step '["migrate.py", "--overwrite", "household-12"]'` (write Gen1 over it) |
-| C7 | `verify.py`, `health.py` |
-| C8 | Only `history.py apply`, then `history.py validate`: the changes Gen1 logged since become versions |
-| C9, C10 | Start the allocation again, `health.py` |
-
-## F. The results
-
-### F1. Getting the files
-
-Every step writes a folder on the Job's volume, named `<UTC time>-<program>`:
-its log, `summary.txt`, and the step's reports. To copy them all to your
-machine:
+Every step writes a folder on the Job's volume, `<UTC time>-<program>`, with
+its log, `summary.txt` and its reports. Copy them all to `./migration-runs`,
+between steps:
 
 ```sh
 kubectl -n "$NS" run migration-files --restart=Never --image=busybox:1.36 --overrides='
@@ -413,28 +302,62 @@ kubectl -n "$NS" cp migration-files:/out ./migration-runs
 kubectl -n "$NS" delete pod migration-files
 ```
 
-Do it between steps: the volume may attach to one node at a time, so a step's
-pod could wait for this one.
-
-| File | From | Holds |
+| File | Step | Holds |
 |---|---|---|
-| `migration-report.xlsx` | `migrate.py` | Summary, failed households, conflicts, what was updated or set inactive, every issue |
-| `farmer-ids.csv` | `--check-ids` | The Farmer IDs to look at |
-| `verify-report.xlsx`, `differences.csv` | `verify.py` | The checks, and every value that differs from Gen1 |
-| `health-report.xlsx` | `health.py` | Counts only: green, amber, red |
-| `left-out.csv` | `history.py` | Households whose history was left out, and why |
+| `migration-report.xlsx` | 7, 12 | Summary, failed households, conflicts, what was updated or set inactive, every issue |
+| `farmer-ids.csv` | 8 | The Farmer IDs to look at |
+| `verify-report.xlsx`, `differences.csv` | 13 | The checks, and every value that differs from Gen1 |
+| `health-report.xlsx` | 13, 16 | Counts only: green, amber, red |
+| `left-out.csv` | 14 | Households whose history was left out, and why |
 
-`migration-report.xlsx`, the CSV files and the logs hold personal data: keep
-them where the data may be kept. What each sheet means:
-[reading-the-reports.md](../quality-assessment/reading-the-reports.md).
+The reports, CSV files and logs hold personal data (`health-report.xlsx`
+excepted): keep them where that data may be kept.
 
-### F2. Exit codes
+## Later runs
+
+While Gen1 is still used, the same steps bring its changes: new records added,
+changed values written over, removed records set inactive. Each time:
+
+1. Steps 1–2 in a new terminal. If the registry was upgraded since, step 3.
+2. Steps 5, 8, 9, 10, 11 (it reserves the numbers Gen1 gave since: without it,
+   the load refuses).
+3. Step 12. Exit code 3 can now also mean **conflicts**: households changed in
+   Gen1 and edited in Gen2 since, left untouched (sheet Conflicts). For each,
+   decide, then:
+   ```sh
+   run_step '["migrate.py", "--resolve", "household-12"]'     # keep Gen2 as it is
+   run_step '["migrate.py", "--overwrite", "household-12"]'   # write Gen1 over it
+   ```
+4. Step 13; of step 14 only `apply` and `validate`; steps 15, 16.
+
+## If something goes wrong
+
+**Inside the window, do step 15 before you leave.** The load can go on later:
+step 12 resumes where it stopped. Numbers reserved in step 11 stay reserved,
+which is harmless.
+
+**To go back** to Gen2 as it was: stop the Job, restore both backups of step 9,
+then step 15. The migration has no undo of its own.
+
+| Seen | Cause | Do |
+|---|---|---|
+| Preflight: `FAILED SOURCE_DSN` or `AUDIT_DSN`, `could not connect` | The cluster can't reach Gen1 | Have the network opened, or use a copy of Gen1 the cluster reaches |
+| Pod `ImagePullBackOff` | The cluster may not pull the image | The admins let the cluster's ECR role read its repository |
+| Pod `Pending` | No room, or the volume is held | `kubectl -n "$NS" describe pod -l job-name=farmer-profile-migration` |
+| `another migration run is active` | One run at a time | Wait for it, or delete its Job |
+| `not reserved in Gen2's ID generator` | Step 11 was skipped | Steps 10, 11, then 12. Nothing was written |
+| `--reserve-ids` refuses: rows `PROCESSING` | Allocation not stopped yet | Step 10, wait, step 11 |
+| `would write over it. Remove those requests first` | A farmer with a Farmer ID also waits for a number in Gen2's queue | Remove those queue rows, then `run_step '["migrate.py", "--finalize-only"]'` |
+| `was migrated from another farmer profile database` | `SOURCE_DSN` points at another Gen1 than last time | Check it. If it is the same data, add `"--accept-source", "<uuid>"` as the message says |
+| `SchemaMismatch` | The image was built on another registry version | Step 3 again |
+
+## Exit codes
 
 | Program | 0 | 1 | 3 |
 |---|---|---|---|
 | `preflight.py` | Everything reached | Something not reached | |
 | `migrate.py --check-ids` | Nothing holds back the load | | Farmer IDs to fix |
-| `migrate.py` (a load) | Everything in | Stopped early | Some households failed or are conflicts |
+| `migrate.py` (a load) | Everything in | Stopped early | Some households failed, or conflicts |
 | `verify.py` | Every check passed | A check failed | |
 | `health.py` | Green or amber | Couldn't measure | Red |
 | `history.py` | Done | Couldn't run | Households left out, or a check failed |
@@ -443,23 +366,21 @@ The Job shows `Failed` for anything but 0.
 
 ## Run record
 
-Copy this for each run and fill it in.
+Copy for each run and fill in.
 
 | | |
 |---|---|
 | Environment, date, who | |
-| Registry staff-api image (A3) | |
-| Migration image (A3) | |
-| Beat deployment and replicas (A6) | |
-| Preflight (A7) | |
-| Gen2 farmers before (A8) | |
-| C1 dry run: exit code, notes | |
-| C2 check-ids: exit code, Farmer IDs to fix | |
-| C3 backups: where | |
-| C4 paused at | |
-| C5 reserve: counts | |
-| C6 load: exit code, time taken, failed households | |
-| C7 verify / health: exit codes, anything red | |
-| C8 history: exit codes, households left out | |
-| C9 resumed at | |
-| C10 health: exit code | |
+| Registry staff-api image, migration image (3) | |
+| Preflight (5) | |
+| Gen2 farmers before, scheduler replicas (6) | |
+| Dry run: exit code, notes (7) | |
+| Check IDs: exit code, Farmer IDs fixed (8) | |
+| Backups: where (9) | |
+| Allocation stopped at (10) | |
+| Reserve: counts (11) | |
+| Load: exit code, time taken, failed households (12) | |
+| Verify, health: exit codes, anything red (13) | |
+| History: exit codes, households left out (14) | |
+| Allocation started at (15) | |
+| Final health: exit code (16) | |
