@@ -85,7 +85,7 @@ farmer profile shows it as the Farmer ID only for a person marked as a farmer. A
 person who isn't a farmer, or is archived, has a number too, and it is reserved
 as well.
 
-**The steps**, for the full load and for every later run. The runbooks ([VM](runbooks/vm-docker.md#c-the-load),
+**The steps**, for the full load and for every later run. The runbooks ([VM](runbooks/vm-docker.md#the-load),
 [Kubernetes](runbooks/kubernetes-job.md#the-load)) have them in their place
 among the others:
 
@@ -111,7 +111,7 @@ report, not handled.
 If farmer profile is still used after the migration, **run the same command,
 `migrate.py --all`, again** (for the Job: delete it and apply it again), with
 Gen2's number allocation paused and the new Farmer IDs reserved first, and
-`history.py apply` after: the runbooks' part E ([VM](runbooks/vm-docker.md#e-later-runs),
+`history.py apply` after: the runbooks' "Later runs" ([VM](runbooks/vm-docker.md#later-runs),
 [Kubernetes](runbooks/kubernetes-job.md#later-runs)) has the steps. It
 compares every household with what was migrated, and brings what changed. For
 600,000 farmers that is estimated at about 15 minutes, scaled from a laptop test
