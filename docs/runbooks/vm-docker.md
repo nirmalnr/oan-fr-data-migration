@@ -1,12 +1,14 @@
 # Runbook: the migration on a VM, with Docker
 
 Moves farmer profile (Gen1) into the Farmer Registry (Gen2) by running the
-migration image with `docker run` on a VM that can reach every database and
-Master Data. The settings are in one `.env` file on the VM, and the reports are
-written to a folder next to it.
+migration image with `docker run` on a Linux VM. Gen2's databases are reached
+through a `kubectl port-forward` tunnel when they are only in the cluster (as
+on OAN staging); Gen1 and Master Data directly. The settings are in one `.env`
+file on the VM, and the reports are written to a folder next to it.
 
-Use [the Kubernetes runbook](kubernetes-job.md) instead when no VM reaches
-Gen2's databases, or the migration should run inside the registry's cluster.
+Use [the Kubernetes runbook](kubernetes-job.md) instead when the tunnel proves
+too slow or keeps dropping in the rehearsal, or the migration should run inside
+the registry's cluster.
 
 Follow it top to bottom. Do all of it on **staging first** (part B), then on
 production. Write down what each step printed in the [run record](#run-record)
@@ -23,14 +25,34 @@ at the end.
 
 Days before the load. Nothing here changes Gen1 or Gen2.
 
+### A0. OAN staging, as deployed
+
+From the deployment repository (`oan-helm`: `environments/staging/values/farmer.yaml`,
+the farmer chart rendered with it, `environments/staging/endpoints.yaml`). Check
+them against the cluster; production has no values in `oan-helm` yet, so find
+its own.
+
+| What | Staging |
+|---|---|
+| The registry's release, namespace | `farmer-registry`, namespace `farmer` |
+| Postgres (every Gen2 database, no PgBouncer) | Service `commons-postgresql` in namespace `commons`, port 5432, **in the cluster only**: reached through the tunnel (A2) |
+| The registry's database, user, password | `farmer_registry`, `farmer_registry_user`, Secret `farmer-registry` key `farmer-registry-db-user` (namespace `farmer`) |
+| The ID generator's database, user, password | `farmer_registry_idgenerator`, `farmer_registry_idgenerator_user`, Secret `farmer-registry-idgenerator` key `farmer-registry-idgenerator-db-user` |
+| Master Data API, public | `https://master-data.qa.oanstaging.com` |
+| Keycloak token URL, public | `https://keycloak.qa.oanstaging.com/realms/staff/protocol/openid-connect/token` |
+| The scheduler's Deployment, replicas | `farmer-registry-celery-beat-producer`, 1 |
+| The registry's images | A private AWS ECR (account `379220350808`, `ap-south-1`) |
+| How it is deployed | Rancher or Jenkins, by hand. No Argo CD: nothing changes the cluster by itself |
+| Farmer profile (Gen1) | Not in `oan-helm`: ask Gen1's admins |
+
 ### A1. What you need
 
 | What | From | For |
 |---|---|---|
 | A Linux VM with Docker, 2 CPUs and 4 GB of memory free, a few GB of disk, and `psql` | The infrastructure team | Everything below |
-| From the VM, network access to the four databases and to Master Data and Keycloak (A7 checks it) | The infrastructure team | Everything below |
-| Pull access to the registry's own images, and a machine to build on (the VM itself is fine) | The cluster's admins | A3 |
-| `kubectl` access to the registry's namespace, to scale one Deployment | The cluster's admins | A6, C4, C9 |
+| From the VM: network access to Gen1's two databases, to Master Data and Keycloak (public on staging), and to the cluster's Kubernetes API (A7 checks it) | The infrastructure team | Everything below |
+| `kubectl` on the VM, with: `pods/portforward` on the Postgres in namespace `commons` (the tunnel); `get` on the two Secrets in A0 (or the passwords from the admins); `patch` on the scheduler's Deployment (A6, C4, C9) | The cluster's admins | A2, A4, C4, C9 |
+| Pull access to the registry's own images (staging: ECR), and a machine to build on (the VM itself is fine) | The cluster's admins | A3 |
 | Farmer profile's database: host, port, name, a **read-only** user | Gen1's admins | `SOURCE_DSN` |
 | Farmer profile's audit database (its change log; Odoo's `log_db.db.*` system parameters say where): host, port, name, a read-only user | Gen1's admins | `AUDIT_DSN` |
 | The registry's database: host, port, name, user. **Postgres directly**, not PgBouncer | The registry's Helm values or admins | `TARGET_DSN` |
@@ -39,11 +61,11 @@ Days before the load. Nothing here changes Gen1 or Gen2.
 | A way to take and restore backups of the registry's and the ID generator's databases | The database admins | C3, D2 |
 | A time window when nobody uses Gen2 | The project | C |
 
-**Addresses seen from the VM.** Inside the cluster, Gen2's databases and Master
-Data have cluster addresses (`http://commons-services-master-data-api`). The
-VM needs addresses it can reach: a load balancer, an ingress, or a node port
-for each. The Keycloak token URL is usually public already. Ask the cluster's
-admins.
+**Why a tunnel.** The tunnel opens the shared Postgres, which holds every
+registry's data, to the VM: the admins may prefer to grant it only for the
+window. A Postgres the VM reaches directly (a production one outside the
+cluster, say) needs no tunnel: use its address in A4 and skip the tunnel in A2.
+Never ask for Postgres to be exposed publicly.
 
 ### A2. The folder on the VM
 
@@ -57,15 +79,31 @@ Every command below runs in `~/farmer-migration`. Run them in `tmux` (or
 matter. `tmux new -s migration` to start, `tmux attach -t migration` to come
 back.
 
-The helpers. Paste them into the terminal (inside tmux):
+**The tunnel** to Gen2's Postgres, in a tmux window of its own (`Ctrl-b c`).
+It starts again by itself when it drops; leave it running through the whole
+run, and stop it with `Ctrl-c` twice when done:
+
+```sh
+while true; do
+  kubectl -n commons port-forward --address 127.0.0.1 svc/commons-postgresql 15432:5432
+  echo "tunnel dropped at $(date -u +%H:%M:%S), restarting"; sleep 2
+done
+```
+
+Both Gen2 databases are on that Postgres, so it serves `TARGET_DSN` and
+`IDGEN_DSN`, at `localhost:15432`.
+
+The helpers. Paste them into another tmux window:
 
 ```sh
 export IMAGE=<the migration image from A3>
+export NS=farmer                           # the registry's namespace (A0)
 
 # Run one step, show its exit code. Its folder of reports is in ./out.
+# --network host: the container reaches the tunnel at localhost.
 #   run_step migrate.py --check-ids
 run_step() {
-  docker run --name farmer-migration --env-file .env -v "$PWD/out:/out" "$IMAGE" "$@"
+  docker run --name farmer-migration --network host --env-file .env -v "$PWD/out:/out" "$IMAGE" "$@"
   echo "exit code: $?"
   docker rm farmer-migration > /dev/null
 }
@@ -87,10 +125,11 @@ migration writes through that image's models. Find it (or ask the cluster's
 admins):
 
 ```sh
-kubectl -n <the registry's namespace> get deploy -o custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[*].image | grep -i staff
+kubectl -n "$NS" get deploy -o custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[*].image | grep -i staff
 ```
 
-Build on it, on the VM:
+Build on it, on the VM. For ECR, sign in first:
+`aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin 379220350808.dkr.ecr.ap-south-1.amazonaws.com`.
 
 ```sh
 docker pull <the staff-api image above>
@@ -112,6 +151,28 @@ Fill in `SOURCE_DSN`, `AUDIT_DSN`, `TARGET_DSN`, `IDGEN_DSN` and the four
 `MDS_*`, with the addresses the VM reaches. One `NAME=value` per line, no
 quotes around the value. Leave the "Local runs only" lines commented out.
 
+On staging (A0), with the tunnel:
+
+```
+TARGET_DSN=postgresql+psycopg2://farmer_registry_user:<password>@localhost:15432/farmer_registry
+IDGEN_DSN=host=localhost port=15432 dbname=farmer_registry_idgenerator user=farmer_registry_idgenerator_user password=<password>
+MDS_API_URL=https://master-data.qa.oanstaging.com
+MDS_TOKEN_URL=https://keycloak.qa.oanstaging.com/realms/staff/protocol/openid-connect/token
+```
+
+The two passwords are in the registry's Secrets. To read one, without it
+showing in your shell's history:
+
+```sh
+kubectl -n "$NS" get secret farmer-registry -o jsonpath='{.data.farmer-registry-db-user}' | base64 -d; echo
+kubectl -n "$NS" get secret farmer-registry-idgenerator -o jsonpath='{.data.farmer-registry-idgenerator-db-user}' | base64 -d; echo
+```
+
+The registry's user owns its tables; ask the admins whether the ID generator's
+user may be used, or for one with `SELECT`, `INSERT`, `UPDATE` on
+`id_pool_farmer` only. `MDS_CLIENT_ID` and `MDS_CLIENT_SECRET`: from the admins
+(the registry's `global.authClientId` and its Keycloak secret).
+
 A password with `@`, `:` or `/` in it must be written `%40`, `%3A`, `%2F` in
 `TARGET_DSN` (a URL). In the others, quote it inside the value:
 `password='p@ss word'`.
@@ -128,20 +189,21 @@ There is no manifest: the image, `.env` and the step's arguments are all a
 
 Gen2 gives farmer numbers from a scheduled job,
 `functional_id_allocation_beat_producer`, in the registry's Celery beat
-Deployment. The load pauses it. Wherever you have `kubectl`:
+Deployment (staging: `farmer-registry-celery-beat-producer`, 1 replica). The
+load pauses it. Check its name and replicas:
 
 ```sh
-export NS=<the registry's namespace>
 kubectl -n "$NS" get deploy | grep -i beat
-export BEAT=<its name>
+export BEAT=<its name>                      # staging: farmer-registry-celery-beat-producer
 kubectl -n "$NS" get deploy "$BEAT" -o jsonpath='{.spec.replicas}{"\n"}'
 ```
 
-Write the replicas in the run record. If you don't have `kubectl`, the
-cluster's admins do C4 and C9 for you, at your call. **To confirm with them:**
-that scaling it to 0 for the window is acceptable (it pauses every scheduled
-job of the registry), and whether Argo CD or another tool would scale it back
-by itself (then pause that tool's sync for the window).
+Write the replicas in the run record. If you may not scale it, the cluster's
+admins do C4 and C9 for you, at your call. **To confirm with them:** that
+scaling it to 0 for the window is acceptable (it pauses every scheduled job of
+the registry). Nothing scales it back by itself on OAN (no Argo CD), but an
+upgrade of the registry's release from Rancher or Jenkins would: agree that
+there is none during the window.
 
 ### A7. Preflight
 
@@ -153,7 +215,9 @@ run_step preflight.py
 ```
 
 Every line should say `OK`, and the exit code 0. A `FAILED` line says what went
-wrong: a host the VM can't reach, a wrong password, a missing table.
+wrong: a host the VM can't reach, a wrong password, a missing table. A
+`FAILED` for `TARGET_DSN` and `IDGEN_DSN` both, with `connection refused` on
+port 15432: the tunnel isn't running.
 
 ### A8. Gen2 as the migration expects it
 
@@ -215,11 +279,14 @@ carried over as they are: worth telling Crop and Livestock about.
 
 ### C3. Before the window
 
-- Nobody uses Gen2 from now until C10. Decide whether Gen1 is frozen too: if
+- Nobody uses Gen2 from now until C10, and nobody upgrades the registry's
+  release (Rancher, Jenkins): it would start the scheduler again. Decide whether Gen1 is frozen too: if
   it isn't, what changes during the load comes with the next run (part E).
 - **Back up** the registry's database and the ID generator's database, with
   the database admins' usual tool. These are the way back (D2). Write where
-  they are in the run record.
+  they are in the run record. OAN's own practice is a `pg_dump` of each
+  database (`oan-helm` `docs/commons-upgrades.md`); staging's Postgres was
+  killed during dumps while its memory limit was 1 GiB (it is 8 GiB now).
 
 ### C4. Pause Gen2's number allocation
 
@@ -332,6 +399,7 @@ nobody uses Gen2 in the window.
 |---|---|---|
 | `FAILED ... could not connect` in preflight | The VM can't reach that database | Open the network path, or use an address the VM reaches |
 | `FAILED MDS_API_URL ...` in preflight | The VM can't reach Master Data or Keycloak, or the client secret is wrong | An address the VM reaches (A1); check the secret |
+| A step ends with `server closed the connection unexpectedly` or `connection refused`, and the tunnel's window says `tunnel dropped` | The tunnel dropped mid-step, and wasn't back within the migration's few retries. What the step wrote is kept up to its last batch | Wait for the tunnel to be back, then run the step again: a load goes on where it stopped. If it keeps dropping, use [the Kubernetes runbook](kubernetes-job.md) |
 | `The container name "/farmer-migration" is already in use` | A step is running, or one ended without `docker rm` | `docker ps -a`: wait for it, or `docker rm farmer-migration` if it has ended |
 | `another migration run is active` | One run at a time, from anywhere | Wait for it |
 | `IDGEN_DSN is not set` / `not reserved in Gen2's ID generator` | C5 was skipped, or `.env` has no `IDGEN_DSN` | C4, C5, then C6 |

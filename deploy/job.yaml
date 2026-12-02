@@ -7,6 +7,9 @@
 #   farmer-profile-migration (never committed); the Master Data URLs and client below;
 # - each step is one Job: the same manifest with that step's args, deleted before the next;
 # - the run folders (log, reports) are on the volume, at /out.
+# On OAN staging (oan-helm): namespace farmer. Its default ServiceAccount carries the ECR pull
+# secret (farmer-registry-ecr-pull-secret, kept fresh by the cluster), so an image pushed to the
+# same ECR account is pulled without imagePullSecrets here, if the ECR role may read its repository.
 # Only one run works at a time. TARGET_DSN must reach Postgres directly: the lock that
 # ensures it does not survive PgBouncer's transaction pooling.
 apiVersion: v1
@@ -34,6 +37,9 @@ spec:
         app.kubernetes.io/name: farmer-profile-migration
     spec:
       restartPolicy: Never
+      # Only for an image in a registry the namespace's default ServiceAccount can't pull from:
+      # imagePullSecrets:
+      #   - name: <a pull secret in this namespace>
       terminationGracePeriodSeconds: 120   # on a stop it finishes its batch and writes its reports
       containers:
         - name: migrate
@@ -51,8 +57,11 @@ spec:
           #   (start Gen2's number allocation again), then ["health.py"]
           args: ["migrate.py", "--all", "--batch-size", "500"]
           env:
+            # As the registry's values have them (global.masterDataApiUrl, global.masterDataTokenUrl,
+            # global.authClientId). OAN staging: the address below, and
+            # https://keycloak.qa.oanstaging.com/realms/staff/protocol/openid-connect/token
             - name: MDS_API_URL
-              value: http://commons-services-master-data-api
+              value: http://commons-services-master-data-api.commons.svc.cluster.local
             - name: MDS_TOKEN_URL
               value: https://KEYCLOAK/realms/REALM/protocol/openid-connect/token
             - name: MDS_CLIENT_ID

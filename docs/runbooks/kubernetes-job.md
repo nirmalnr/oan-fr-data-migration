@@ -24,12 +24,35 @@ at the end.
 
 Days before the load. Nothing here changes Gen1 or Gen2.
 
+### A0. OAN staging, as deployed
+
+From the deployment repository (`oan-helm`: `environments/staging/values/farmer.yaml`,
+the farmer chart rendered with it, `environments/staging/endpoints.yaml`). Check
+them against the cluster; production has no values in `oan-helm` yet, so find
+its own.
+
+| What | Staging |
+|---|---|
+| The registry's release, namespace | `farmer-registry`, namespace `farmer` |
+| Postgres (every Gen2 database, no PgBouncer) | `commons-postgresql.commons.svc.cluster.local:5432`, in the cluster only |
+| The registry's database, user, password | `farmer_registry`, `farmer_registry_user`, Secret `farmer-registry` key `farmer-registry-db-user` |
+| The ID generator's database, user, password | `farmer_registry_idgenerator`, `farmer_registry_idgenerator_user`, Secret `farmer-registry-idgenerator` key `farmer-registry-idgenerator-db-user` |
+| Master Data API | `http://commons-services-master-data-api.commons.svc.cluster.local` (public: `https://master-data.qa.oanstaging.com`) |
+| Keycloak token URL | `https://keycloak.qa.oanstaging.com/realms/staff/protocol/openid-connect/token` |
+| The scheduler's Deployment, replicas | `farmer-registry-celery-beat-producer`, 1 |
+| The registry's images | A private AWS ECR (account `379220350808`, `ap-south-1`). The namespace's `default` ServiceAccount pulls them with `farmer-registry-ecr-pull-secret` |
+| How it is deployed | Rancher or Jenkins, by hand. No Argo CD: nothing changes the cluster by itself |
+| Farmer profile (Gen1) | Not in `oan-helm`: ask Gen1's admins |
+
+The cluster is one node: the Job runs beside every registry and the shared
+Postgres. Run it outside busy hours on staging too.
+
 ### A1. What you need
 
 | What | From | For |
 |---|---|---|
 | `kubectl` access to the registry's namespace: create Jobs, Pods and Secrets, scale Deployments | The cluster's admins | Everything below |
-| Push access to an image registry the cluster pulls from, and pull access to the registry's own images | The cluster's admins | A3 |
+| Pull access to the registry's own images (staging: ECR), and push access to a repository the cluster can pull from (staging: a repository in the same ECR account that the cluster's ECR role may read) | The cluster's admins | A3 |
 | Farmer profile's database: host, port, name, a **read-only** user | Gen1's admins | `SOURCE_DSN` |
 | Farmer profile's audit database (its change log; Odoo's `log_db.db.*` system parameters say where): host, port, name, a read-only user | Gen1's admins | `AUDIT_DSN` |
 | The registry's database: host, port, name, user. **Postgres directly**, not PgBouncer | The registry's Helm values or admins | `TARGET_DSN` |
@@ -46,7 +69,7 @@ databases.** Gen2's databases and Master Data already are. A7 checks this.
 Every command below uses these. Set them in each new terminal:
 
 ```sh
-export NS=<the registry's namespace>
+export NS=<the registry's namespace>        # staging: farmer
 cd <a checkout of this repository, at the commit you run>
 ```
 
@@ -86,7 +109,8 @@ migration writes through that image's models. Find it:
 kubectl -n "$NS" get deploy -o custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[*].image | grep -i staff
 ```
 
-Build on it and push:
+Build on it and push. For ECR, sign in first:
+`aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin 379220350808.dkr.ecr.ap-south-1.amazonaws.com`.
 
 ```sh
 docker build --build-arg REGISTRY_IMAGE=<the staff-api image above> -t <your registry>/farmer-profile-migration:<tag> .
@@ -96,21 +120,38 @@ docker push <your registry>/farmer-profile-migration:<tag>
 Write both images in the run record. If the registry is upgraded before the
 load, build again on the new one.
 
+The Job runs as the namespace's `default` ServiceAccount, so it pulls with the
+same credentials as the registry. On staging, ECR has refused a new repository
+before (`oan-helm` `docs/ecr-pull-access.md`): if the pod shows
+`ImagePullBackOff`, the admins must let the cluster's ECR role read the new
+repository.
+
 ### A4. The secret
 
-Fill in your values, then run it. The passwords stay in the cluster:
+The Gen2 passwords are in the registry's own Secrets (A0). Read them into
+your shell, without printing them:
+
+```sh
+REG_PW=$(kubectl -n "$NS" get secret farmer-registry -o jsonpath='{.data.farmer-registry-db-user}' | base64 -d)
+IDGEN_PW=$(kubectl -n "$NS" get secret farmer-registry-idgenerator -o jsonpath='{.data.farmer-registry-idgenerator-db-user}' | base64 -d)
+```
+
+Fill in the rest, then run it. The passwords stay in the cluster:
 
 ```sh
 kubectl -n "$NS" create secret generic farmer-profile-migration \
   --from-literal=SOURCE_DSN='host=<gen1 db host> port=5432 dbname=<gen1 db> user=<read-only user> password=<...>' \
   --from-literal=AUDIT_DSN='host=<audit db host> port=5432 dbname=<audit db> user=<read-only user> password=<...>' \
-  --from-literal=TARGET_DSN='postgresql+psycopg2://<user>:<password>@<registry db host>:5432/<registry db>' \
-  --from-literal=IDGEN_DSN='host=<id generator db host> port=5432 dbname=<its db> user=<...> password=<...>' \
+  --from-literal=TARGET_DSN="postgresql+psycopg2://farmer_registry_user:$REG_PW@commons-postgresql.commons.svc.cluster.local:5432/farmer_registry" \
+  --from-literal=IDGEN_DSN="host=commons-postgresql.commons.svc.cluster.local port=5432 dbname=farmer_registry_idgenerator user=farmer_registry_idgenerator_user password=$IDGEN_PW" \
   --from-literal=MDS_CLIENT_SECRET='<the registry client secret>'
 ```
 
-A password with `@`, `:` or `/` in it must be written `%40`, `%3A`, `%2F` in
-`TARGET_DSN` (a URL). In the others, quote it: `password='p@ss word'`.
+The two Gen2 lines are staging's (A0). A password with `@`, `:` or `/` in it
+must be written `%40`, `%3A`, `%2F` in `TARGET_DSN` (a URL). In the others,
+quote it: `password='p@ss word'`. The registry's user owns its tables; ask the
+admins whether the ID generator's user may be used, or for one with `SELECT`,
+`INSERT`, `UPDATE` on `id_pool_farmer` only.
 
 ### A5. `deploy/job.yaml`
 
@@ -118,24 +159,26 @@ Set, in your checkout:
 
 - `image:` the image from A3.
 - `MDS_API_URL`, `MDS_TOKEN_URL`, `MDS_CLIENT_ID` under `env:`, as the
-  registry's Helm values have them.
+  registry's Helm values have them (staging: A0).
 
 ### A6. The registry's scheduler
 
 Gen2 gives farmer numbers from a scheduled job,
 `functional_id_allocation_beat_producer`, in the registry's Celery beat
-Deployment. The load pauses it. Find it and how many replicas it runs:
+Deployment (staging: `farmer-registry-celery-beat-producer`, 1 replica). The
+load pauses it. Check its name and replicas:
 
 ```sh
 kubectl -n "$NS" get deploy | grep -i beat
-export BEAT=<its name>
+export BEAT=<its name>                      # staging: farmer-registry-celery-beat-producer
 kubectl -n "$NS" get deploy "$BEAT" -o jsonpath='{.spec.replicas}{"\n"}'
 ```
 
 Write the replicas in the run record. **To confirm with the cluster's admins:**
 that scaling it to 0 for the window is acceptable (it pauses every scheduled
-job of the registry), and whether Argo CD or another tool would scale it back
-by itself (then pause that tool's sync for the window).
+job of the registry). Nothing scales it back by itself on OAN (no Argo CD), but
+an upgrade of the registry's release from Rancher or Jenkins would: agree that
+there is none during the window.
 
 ### A7. Preflight
 
@@ -209,11 +252,14 @@ carried over as they are: worth telling Crop and Livestock about.
 
 ### C3. Before the window
 
-- Nobody uses Gen2 from now until C10. Decide whether Gen1 is frozen too: if
+- Nobody uses Gen2 from now until C10, and nobody upgrades the registry's
+  release (Rancher, Jenkins): it would start the scheduler again. Decide whether Gen1 is frozen too: if
   it isn't, what changes during the load comes with the next run (part E).
 - **Back up** the registry's database and the ID generator's database, with
   the database admins' usual tool. These are the way back (D2). Write where
-  they are in the run record.
+  they are in the run record. OAN's own practice is a `pg_dump` of each
+  database (`oan-helm` `docs/commons-upgrades.md`); staging's Postgres was
+  killed during dumps while its memory limit was 1 GiB (it is 8 GiB now).
 
 ### C4. Pause Gen2's number allocation
 
