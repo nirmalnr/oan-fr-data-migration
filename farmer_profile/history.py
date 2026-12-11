@@ -803,6 +803,8 @@ def write(dst, regs, household_key, out, used, run_id):
             for v in mine:
                 for sec in sections_of(reg, v["version"], v.get("changed")):
                     subject = subjects[sec["subject"]]
+                    if subject.get(v["record"]) is None:
+                        continue  # a section shown on another register's page: no such page for a record not under one
                     cr = None
                     if v["version"] == "change":
                         cr = change_request_id(register, subject.get(v["record"]), sec["section_id"], f"g{v['log_ids'][0]}")
