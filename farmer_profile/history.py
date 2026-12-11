@@ -218,27 +218,34 @@ class Register:
         first = self.sections[0]
         self.section_id, self.tab_id = first["section_id"], first["tab_id"]
         self.is_primary = first["is_primary"]
-        found = [{"register_id": first["subject_register_id"]}]
-        # The subject: the record of the register the section is in (the farmer for a
-        # land, the household for a member), up the link_internal_record_id chain.
+        # The subject of a section: the record of the register the section is in (the farmer for a land, the
+        # household for a member), up the link_internal_record_id chain. A section of this register can be shown
+        # under another register's page (the farmer's personal details on the household's Farmer tab): its
+        # versions belong to that page's record, so each section has its own subject, as the registry stamps it.
         by_id = {d["register_id"]: m for m, d in defs.items()}
-        target, current = found[0]["register_id"], self.register_id
-        self.subject_register = by_id.get(target, target)
-        expr, depth = "live.internal_record_id", 0
+        for sec in self.sections:
+            sec["subject"] = self._subject_expr(sec["subject_register_id"], by_id, defs)
+        self.subject_register = by_id.get(first["subject_register_id"], first["subject_register_id"])
+        self.subject = first["subject"]
+
+    def _subject_expr(self, target, by_id, defs) -> str:
+        """SQL (over live) for the record, in the register `target`, that a record of this register is under."""
+        name = by_id.get(target, target)
+        current, expr, depth = self.register_id, "live.internal_record_id", 0
         while current != target:
             if depth == 0:
                 expr = "live.link_internal_record_id"
             else:
                 table = TABLES.get(by_id.get(current))
                 if not table:
-                    raise SetupError(f"cannot follow {mnemonic} up to {self.subject_register}")
+                    raise SetupError(f"cannot follow {self.mnemonic} up to {name}")
                 expr = (f"(SELECT p{depth}.link_internal_record_id FROM {table} p{depth} "
                         f"WHERE p{depth}.internal_record_id = {expr})")
             current = defs[by_id[current]]["master_register_id"] if current in by_id else None
             depth += 1
             if current is None or depth > 6:
-                raise SetupError(f"{mnemonic} is not under {self.subject_register}")
-        self.subject = expr
+                raise SetupError(f"{self.mnemonic} is not under {name}")
+        return expr
 
     def compare(self, alias, leave_out=()):
         return ", ".join(self.compared(alias, c) for c in self.columns if c not in leave_out)
@@ -786,13 +793,16 @@ def write(dst, regs, household_key, out, used, run_id):
             if not mine:
                 continue
             ids = sorted({v["record"] for v in mine})
-            cur.execute(f"SELECT live.internal_record_id, {reg.subject} FROM {reg.live} live "
-                        f"WHERE live.internal_record_id = ANY(%s)", (ids,))
-            subject = dict(cur.fetchall())
+            subjects = {}  # the subject expression -> record id -> the record it is under
+            for expr in sorted({sec["subject"] for sec in reg.sections}):
+                cur.execute(f"SELECT live.internal_record_id, {expr} FROM {reg.live} live "
+                            f"WHERE live.internal_record_id = ANY(%s)", (ids,))
+                subjects[expr] = dict(cur.fetchall())
             cols = reg.columns
             history, written = [], []
             for v in mine:
                 for sec in sections_of(reg, v["version"], v.get("changed")):
+                    subject = subjects[sec["subject"]]
                     cr = None
                     if v["version"] == "change":
                         cr = change_request_id(register, subject.get(v["record"]), sec["section_id"], f"g{v['log_ids'][0]}")
